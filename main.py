@@ -10196,7 +10196,7 @@ info_command("boosters", "Members boosting this server",
              lambda g: list_text([m.mention for m in g.premium_subscribers]) or "None", "vip")
 info_command("boostlevel", "Server boost level",
              lambda g: f"**Level:** {g.premium_tier}\n**Boosts:** {g.premium_subscription_count or 0}", "vip")
-info_command("emojis", "Server emojis", lambda g: list_text([str(x) for x in g.emojis], 40), "rex_love")
+info_command("serveremojis", "Server emojis", lambda g: list_text([str(x) for x in g.emojis], 40), "rex_love")
 info_command("stickers", "Server stickers", lambda g: list_text([f"`{x.name}`" for x in g.stickers], 40), "page")
 info_command("roles", "Server roles", lambda g: list_text([r.mention for r in reversed(g.roles) if not r.is_default()], 40), "reactionrole")
 info_command("channels", "Channel counts",

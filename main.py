@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 import aiohttp  # installed together with discord.py
+from aiohttp import web as tier_web
 
 try:
     import psycopg2
@@ -1804,6 +1805,7 @@ class MyBot(commands.Bot):
         except (discord.HTTPException, app_commands.AppCommandError) as error:
             startup_report["sync"] = f"FAILED: {error}"
         print(f"Slash command sync: {startup_report['sync']}")
+        await start_tier_web()
 
 bot = MyBot()
 
@@ -11763,6 +11765,9 @@ async def setup_hub(ctx: commands.Context):
 
 
 # ---------------- Tier testing (fully GUI: !tiersetup) ----------------
+TIER_TROPHY = "<a:trophy_gif:1581907862752465037>"  # change with /settrophy
+TIER_ARROW = "<:arrow2:1564583114116702339>"  # change with /tierresultarrow
+TIER_POINTS = {"HT1": 60, "LT1": 45, "HT2": 30, "LT2": 20, "HT3": 10, "LT3": 6, "HT4": 4, "LT4": 3, "HT5": 2, "LT5": 1}
 TIER_ORDER = ["LT5", "HT5", "LT4", "HT4", "LT3", "HT3", "LT2", "HT2", "LT1", "HT1"]
 TIER_DEFAULT = {
     "modes": ["Sword", "Axe", "Spear Mace", "Mace", "Netherite Pot", "Diamond Pot", "Crystal", "UHC", "SMP",
@@ -12430,12 +12435,16 @@ async def tier_body(ign: str, account: str, user_id: int) -> str:
 def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, old: str, tier: str,
                      tester: discord.abc.User, body: str) -> discord.Embed:
     member = guild.get_member(user_id)
+    cfg = tier_cfg(guild.id)
+    trophy, mark = cfg.get("trophy") or TIER_TROPHY, cfg.get("result_arrow") or TIER_ARROW
     ign = user.get("ign") or ""
     name = ign or (member.display_name if member else "Player")
-    embed = BareEmbed(title=fit(f"{discord.utils.escape_markdown(name)}'s Tier Update \U0001F3C6", 256), color=TIER_COLOR)
+    lines = [f"## {trophy} {discord.utils.escape_markdown(name)}'s Tier Update {trophy}"]
     for label, value in (("Tester", tester.mention), ("Minecraft Username", f"`{ign or '?'}`"), ("Game Mode", f"`{mode}`"),
                          ("Previous Rank", f"`{old}`"), ("Rank Earned", f"`{tier}`"), ("Region", f"`{user.get('region', '?')}`")):
-        embed.add_field(name=label, value=value, inline=False)
+        lines.append(f"{mark} **{label}:** {value}")
+    # custom emojis do not show in embed titles or field names everywhere, so everything is in the description
+    embed = BareEmbed(description=fit("\n".join(lines), 4096), color=TIER_COLOR)
     embed.set_thumbnail(url=body)
     footer = tier_cfg(guild.id).get("footer") or f"{guild.name} | Tier Test"
     embed.set_footer(text=footer[:200], icon_url=guild.icon.url if guild.icon else None)
@@ -12448,6 +12457,13 @@ async def tier_apply(guild: discord.Guild, user_id: int, mode: str, tier: str, t
     user = users.setdefault(str(user_id), {})
     old = user.setdefault("tiers", {}).get(mode, "Unranked")
     user["tiers"][mode] = tier
+    joined = guild.get_member(user_id)
+    if joined:
+        user["name"] = joined.display_name
+    recent = tier_data(guild.id, "recent").get("list", [])
+    recent.insert(0, {"name": user.get("ign") or user.get("name") or "Player", "mode": mode, "old": old,
+                      "tier": tier, "time": int(time.time())})
+    tier_save(guild.id, "recent", {"list": recent[:10]})
     user.setdefault("cooldown", {})[mode] = int(time.time()) + int(cfg["cooldown"]) * 86400
     tier_save(guild.id, "users", users)
     member = guild.get_member(user_id)
@@ -12856,6 +12872,152 @@ async def tierset_command(ctx: commands.Context, member: discord.Member, tier: s
     await ctx.send(st(f"{member.mention} is now {found} {tier.upper()}."), allowed_mentions=NO_PINGS)
 
 
+# ---------------- Result emojis ----------------
+async def tier_set_emoji(ctx: commands.Context, key: str, emoji: str, what: str):
+    emoji = emoji.strip()
+    if not re.fullmatch(r"<a?:\w{2,32}:\d{15,22}>", emoji):
+        return await ctx.send(st("Use a custom server emoji, for example <:name:123456789012345678>."), ephemeral=True)
+    set_setting(ctx.guild.id, "tiers", {**(get_setting(ctx.guild.id, "tiers") or {}), key: emoji})
+    await ctx.send(st(f"{what} for tier results is now {emoji}"), ephemeral=True)
+
+
+@admin_command("settrophy", "Set the trophy emoji of tier results")
+@app_commands.describe(emoji="A custom emoji")
+async def settrophy(ctx: commands.Context, emoji: str):
+    await tier_set_emoji(ctx, "trophy", emoji, "Trophy")
+
+
+@admin_command("tierresultarrow", "Set the arrow emoji of tier result lines")
+@app_commands.describe(emoji="A custom emoji")
+async def tierresultarrow(ctx: commands.Context, emoji: str):
+    await tier_set_emoji(ctx, "result_arrow", emoji, "Arrow")
+
+
+# ---------------- Tier website ----------------
+def tier_web_data() -> dict:
+    """Public data only: names, regions, tiers and points. No Discord IDs."""
+    wanted = os.getenv("WEB_GUILD_ID", "").strip()
+
+    def ranked(g):
+        return sum(1 for u in tier_data(g.id, "users").values() if u.get("tiers"))
+
+    guild = bot.get_guild(int(wanted)) if wanted.isdigit() else max(bot.guilds, key=ranked, default=None)
+    if not guild:
+        return {"server": "Tier List", "icon": "", "modes": TIER_DEFAULT["modes"], "players": [], "recent": []}
+    modes = tier_cfg(guild.id)["modes"]
+    players = []
+    for uid, user in tier_data(guild.id, "users").items():
+        tiers = {m: t for m, t in user.get("tiers", {}).items() if m in modes and t in TIER_POINTS}
+        if not tiers:
+            continue
+        member = guild.get_member(int(uid))
+        ign = user.get("ign") or ""
+        premium = "crack" not in str(user.get("account", "")).lower() and re.fullmatch(r"\w{1,16}", ign, re.ASCII)
+        players.append({"name": ign or (member.display_name if member else user.get("name", "Player")),
+                        "region": user.get("region", "?"), "skin": ign if premium else "MHF_Steve",
+                        "tiers": tiers, "points": sum(TIER_POINTS[t] for t in tiers.values())})
+    players.sort(key=lambda p: (-p["points"], p["name"].lower()))
+    return {"server": guild.name, "icon": guild.icon.url if guild.icon else "", "modes": modes,
+            "players": players, "recent": tier_data(guild.id, "recent").get("list", [])}
+
+
+async def tier_web_page(request):
+    return tier_web.Response(text=TIER_WEB_HTML, content_type="text/html")
+
+
+async def tier_web_api(request):
+    return tier_web.json_response(tier_web_data(), headers={"Cache-Control": "no-store"})
+
+
+async def start_tier_web():
+    port = os.getenv("WEB_PORT") or os.getenv("PORT") or os.getenv("SERVER_PORT") or "8080"
+    try:
+        app = tier_web.Application()
+        app.router.add_get("/", tier_web_page)
+        app.router.add_get("/api/tiers", tier_web_api)
+        runner = tier_web.AppRunner(app, access_log=None)
+        await runner.setup()
+        await tier_web.TCPSite(runner, "0.0.0.0", int(port)).start()
+        print(f"Tier website running on port {port}")
+    except (OSError, ValueError) as error:  # the bot keeps running without the website
+        print(f"Tier website could not start: {error!r}")
+
+
+TIER_WEB_HTML = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>[1.21+] Minecraft PvP Community Tiers</title>
+<link href="https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@500;700&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:dark;--bg:#1d2130;--stone:#2a3042;--edge:#414a66;--text:#eef0f7;--dim:#a3abc4;--gold:#f4bd45;--diamond:#62d6cf}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 Figtree,system-ui,sans-serif}
+main{max-width:760px;margin:auto;padding:24px 16px 64px}
+h1,h2,.tier,.pos{font-family:'Pixelify Sans',monospace}
+h1{font-size:clamp(1.5rem,6vw,2.4rem);margin:0;display:flex;gap:12px;align-items:center}h1 img{width:48px;height:48px}
+p{color:var(--dim);margin:4px 0 20px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0}
+button,input{font:inherit;color:inherit;background:var(--stone);border:2px solid var(--edge);padding:6px 12px}
+button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid var(--diamond)}
+nav button[aria-pressed=true]{background:var(--gold);border-color:var(--gold);color:#1d2130;font-weight:600}
+input{width:100%}
+#podium{display:flex;align-items:flex-end;gap:8px;margin:28px 0 12px}
+#podium button{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;border-width:6px 2px 2px;overflow-wrap:anywhere}
+#podium img{width:64px;max-width:80%}
+.p1{order:2;height:250px;border-top-color:var(--gold)!important}.p2{order:1;height:220px;border-top-color:#cfd6e6!important}.p3{order:3;height:200px;border-top-color:#d08a55!important}
+.row{display:flex;width:100%;align-items:center;gap:12px;text-align:left;margin-top:6px}
+.row img{width:32px;height:32px}.row b{flex:1;overflow-wrap:anywhere}.pos{width:34px;color:var(--dim)}
+.tier{color:var(--diamond)}
+h2{margin:36px 0 8px}
+dialog{background:var(--stone);color:var(--text);border:3px solid var(--gold);width:min(360px,92vw);text-align:center}
+dialog::backdrop{background:#000a}dialog div{display:flex;justify-content:space-between;border-top:1px solid var(--edge);padding:6px 0}
+</style></head><body><main>
+<h1><img id="icon" alt="" hidden><span>[1.21+] Minecraft PvP Community Tiers</span></h1>
+<p id="stats">Loading rankings…</p>
+<input id="find" placeholder="Search a player" aria-label="Search a player">
+<nav id="tabs"></nav>
+<section id="podium"></section><section id="list"></section>
+<h2>Latest results</h2><section id="recent"></section>
+</main><dialog id="card"></dialog>
+<script>
+let data, mode='Overall';
+const $=id=>document.getElementById(id);
+const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
+const pic=(kind,p,size)=>{const i=el('img');i.src=`https://mc-heads.net/${kind}/${encodeURIComponent(p.skin)}/${size}`;i.alt='';return i};
+const ORDER=['LT5','HT5','LT4','HT4','LT3','HT3','LT2','HT2','LT1','HT1'];
+const score=p=>mode==='Overall'?p.points+' pts':p.tiers[mode];
+function profile(p){
+  const d=$('card');d.replaceChildren(pic('body',p,120),el('h2','',p.name),el('p','',`Region ${p.region}, ${p.points} points, #${data.players.indexOf(p)+1} overall`));
+  for(const m of data.modes){const r=el('div');r.append(el('span','',m),el('span','tier',p.tiers[m]||'Unranked'));d.append(r)}
+  const x=el('button','','Close');x.onclick=()=>d.close();d.append(x);d.showModal();
+}
+function row(p,n){const b=el('button','row');b.append(el('span','pos','#'+n),pic('avatar',p,32),el('b','',p.name),el('span','tier',score(p)));b.onclick=()=>profile(p);return b}
+function draw(){
+  $('tabs').replaceChildren(...['Overall',...data.modes].map(m=>{const b=el('button','',m);b.setAttribute('aria-pressed',m===mode);b.onclick=()=>{mode=m;draw()};return b}));
+  let all=[...data.players];
+  if(mode!=='Overall')all=all.filter(p=>p.tiers[mode]).sort((a,b)=>ORDER.indexOf(b.tiers[mode])-ORDER.indexOf(a.tiers[mode])||b.points-a.points);
+  const q=$('find').value.trim().toLowerCase();
+  const top=q?[]:all.slice(0,3);
+  $('podium').replaceChildren(...top.map((p,i)=>{const b=el('button','p'+(i+1));b.append(pic('body',p,64),el('b','',`#${i+1} ${p.name}`),el('span','tier',score(p)));b.onclick=()=>profile(p);return b}));
+  const rest=q?all.filter(p=>p.name.toLowerCase().includes(q)).slice(0,25).map(p=>row(p,all.indexOf(p)+1)):all.slice(3,10).map((p,i)=>row(p,i+4));
+  $('list').replaceChildren(...rest);
+  if(!all.length||(q&&!rest.length))$('list').replaceChildren(el('p','',q?'No ranked player has that name.':'No results yet. Finish a tier test and it appears here.'));
+}
+async function load(){
+  try{
+    data=await (await fetch('/api/tiers')).json();
+    if(mode!=='Overall'&&!data.modes.includes(mode))mode='Overall';
+        if(data.icon){$('icon').src=data.icon;$('icon').hidden=false}
+    $('stats').textContent=`${data.players.length} ranked players across ${data.modes.length} game modes`;
+    $('recent').replaceChildren(...data.recent.map(r=>el('p','',`${r.name}: ${r.mode}, ${r.old} to ${r.tier} (${new Date(r.time*1000).toLocaleDateString()})`)));
+    draw();
+  }catch(e){$('stats').textContent='Could not load rankings. Retrying shortly.'}
+}
+$('find').oninput=()=>data&&draw();
+load();setInterval(load,20000);
+</script></body></html>
+"""
+
+
 # ---------------- Help ----------------
 HELP_PAGES = {
     "General": ("\U0001F4CC", [
@@ -12909,6 +13071,7 @@ HELP_PAGES = {
         ("greetset", "", "Welcome, leave and boost menu"), ("greettest", "[welcome|leave|boost]", "Send a test message"),
         ("greetoff", "[welcome|leave|boost]", "Turn a message off")]),
     "Setup": ("\u2699\uFE0F", [
+        ("settrophy", "<emoji>", "Trophy of tier results"), ("tierresultarrow", "<emoji>", "Arrow of tier results"),
         ("embed", "[color: #hex] msg: <text>", "Send embed"), ("announce", "<message>", "Announce"),
         ("announceset", "<#channel> <@role>", "Announce setup"),
         ("rolelogs", "<#channel>", "Promote and demote logs"), ("prefix", "<new>", "Change prefix"),

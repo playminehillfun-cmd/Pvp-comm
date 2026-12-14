@@ -1563,7 +1563,7 @@ class CloseTicketView(IconView):
 
 
 # ---------------- Bot ----------------
-NOPREFIX_NEVER = {"emojiclean", "dmallwhitelist", "antinuke", "noprefix", "noprefixbanned", "banwhitelist", "tos", "tosset", "ratingset", "ratinget"}  # these always need the prefix
+NOPREFIX_NEVER = {"tierreset", "emojiclean", "dmallwhitelist", "antinuke", "noprefix", "noprefixbanned", "banwhitelist", "tos", "tosset", "ratingset", "ratinget"}  # these always need the prefix
 # words like "play" or "stop" are common in chat, so without a prefix they need the author to be in voice
 NOPREFIX_VOICE = {"play", "skip", "pause", "resume", "stop", "leave", "volume", "queue", "nowplaying", "np",
                   "panel", "music-panel"}
@@ -12462,8 +12462,9 @@ async def tier_apply(guild: discord.Guild, user_id: int, mode: str, tier: str, t
         user["name"] = joined.display_name
     recent = tier_data(guild.id, "recent").get("list", [])
     recent.insert(0, {"name": user.get("ign") or user.get("name") or "Player", "mode": mode, "old": old,
-                      "tier": tier, "time": int(time.time())})
-    tier_save(guild.id, "recent", {"list": recent[:10]})
+                      "tier": tier, "time": int(time.time()), "region": user.get("region", ""),
+                      "tester": tester.display_name})
+    tier_save(guild.id, "recent", {"list": recent[:200]})
     user.setdefault("cooldown", {})[mode] = int(time.time()) + int(cfg["cooldown"]) * 86400
     tier_save(guild.id, "users", users)
     member = guild.get_member(user_id)
@@ -12893,6 +12894,86 @@ async def tierresultarrow(ctx: commands.Context, emoji: str):
     await tier_set_emoji(ctx, "result_arrow", emoji, "Arrow")
 
 
+def may_tierreset(guild_id: int, user_id: int) -> bool:
+    return is_bot_owner(user_id) or user_id in (get_setting(guild_id, "tierreset_wl") or {}).get("ids", [])
+
+
+@bot.hybrid_group(name="tierreset", fallback="run", description="Delete tier ranks (owners and whitelist only)")
+@commands.guild_only()
+@app_commands.guild_only()
+@app_commands.describe(confirm="Type confirm", member="Leave empty to reset everyone")
+async def tierreset(ctx: commands.Context, confirm: str = "", member: Optional[discord.Member] = None):
+    if not may_tierreset(ctx.guild.id, ctx.author.id):
+        return await ctx.send(st("Only the main owner, bot owners and whitelisted users can reset ranks."), ephemeral=True)
+    if confirm.lower() != "confirm":
+        return await ctx.send(st("This deletes ranks for good. Use /tierreset confirm (add a member to reset only them)."), ephemeral=True)
+    await ctx.defer(ephemeral=True)
+    guild = ctx.guild
+    cfg, users = tier_cfg(guild.id), tier_data(guild.id, "users")
+    targets = [str(member.id)] if member else list(users)
+    cleared = []
+    for uid in targets:
+        user = users.get(uid, {})
+        if user.get("tiers"):
+            cleared.append((int(uid), user.pop("tiers")))
+            user.pop("cooldown", None)
+    tier_save(guild.id, "users", users)  # IGN and region stay, so nobody has to verify again
+    gone = {str(user.get(k)) for user in [users.get(str(member.id), {})] for k in ("ign", "name")} if member else None
+    recent = tier_data(guild.id, "recent").get("list", [])
+    tier_save(guild.id, "recent", {"list": [r for r in recent if r["name"] not in gone] if member else []})
+    for uid, tiers in cleared:
+        player = guild.get_member(uid)
+        if not player:
+            continue
+        names = {f"{mode} {t}" for mode in tiers for t in TIER_ORDER}
+        ids = {i for mode in tiers for i in cfg["roles"].get(mode, {}).values()}
+        roles = [r for r in player.roles if r.name in names or r.id in ids]
+        if roles:
+            try:
+                await player.remove_roles(*roles, reason="Tier reset")
+            except discord.HTTPException as error:
+                print(f"Tier reset role: {error!r}")
+    await ctx.send(st(f"Reset done: ranks of {len(cleared)} player(s) deleted."), ephemeral=True)
+
+
+@tierreset.command(name="wl", description="Whitelist for tierreset (main owner and bot owners)")
+@commands.guild_only()
+@app_commands.describe(action="add, remove or list", member="Who to add or remove")
+@app_commands.choices(action=[app_commands.Choice(name=a, value=a) for a in ("add", "remove", "list")])
+async def tierreset_wl(ctx: commands.Context, action: str = "list", member: Optional[discord.Member] = None):
+    if not is_bot_owner(ctx.author.id):
+        return await ctx.send(st("Only the main owner and bot owners can manage this whitelist."), ephemeral=True)
+    ids = (get_setting(ctx.guild.id, "tierreset_wl") or {}).get("ids", [])
+    action = action.lower()
+    if action == "list":
+        names = ", ".join(f"<@{i}>" for i in ids) or "nobody"
+        return await ctx.send(st(f"Whitelisted for tierreset: {names}"), ephemeral=True, allowed_mentions=NO_PINGS)
+    if action not in ("add", "remove") or not member:
+        return await ctx.send(st("Use /tierreset wl with add or remove and pick a member."), ephemeral=True)
+    ids = [i for i in ids if i != member.id] + ([member.id] if action == "add" else [])
+    set_setting(ctx.guild.id, "tierreset_wl", {"ids": ids})
+    word = "added to" if action == "add" else "removed from"
+    await ctx.send(st(f"{member.mention} was {word} the tierreset whitelist."), ephemeral=True, allowed_mentions=NO_PINGS)
+
+
+@bot.hybrid_command(name="linkmc", description="Link your Minecraft name to your Discord account")
+@commands.guild_only()
+@app_commands.guild_only()
+@app_commands.describe(ign="Minecraft username", region="Your region, for example AS", account="premium or cracked")
+async def linkmc(ctx: commands.Context, ign: str, region: str, account: str = "premium"):
+    ign = ign.removeprefix("ign:")
+    region = region.removeprefix("region:").upper()
+    account = account.removeprefix("account:").lower()
+    cfg, users = tier_cfg(ctx.guild.id), tier_data(ctx.guild.id, "users")
+    if not re.fullmatch(r"\w{3,16}", ign, re.ASCII) or region not in cfg["regions"] or account not in ("premium", "cracked"):
+        return await ctx.send(st(f"Use a real username, a region ({', '.join(cfg['regions'])}) and premium or cracked."), ephemeral=True)
+    if any(uid != str(ctx.author.id) and str(u.get("ign", "")).lower() == ign.lower() for uid, u in users.items()):
+        return await ctx.send(st("That username is already linked to another member. Ask staff for help."), ephemeral=True)
+    users.setdefault(str(ctx.author.id), {}).update(ign=ign, region=region, account=account, name=ctx.author.display_name)
+    tier_save(ctx.guild.id, "users", users)
+    await ctx.send(st(f"Linked Minecraft account `{ign}`."), ephemeral=True)
+
+
 # ---------------- Tier website ----------------
 def tier_web_data() -> dict:
     """Public data only: names, regions, tiers and points. No Discord IDs."""
@@ -12903,7 +12984,7 @@ def tier_web_data() -> dict:
 
     guild = bot.get_guild(int(wanted)) if wanted.isdigit() else max(bot.guilds, key=ranked, default=None)
     if not guild:
-        return {"server": "Tier List", "icon": "", "modes": TIER_DEFAULT["modes"], "players": [], "recent": []}
+        return {"server": "Tier List", "icon": "", "modes": TIER_DEFAULT["modes"], "regions": TIER_DEFAULT["regions"], "players": [], "recent": []}
     modes = tier_cfg(guild.id)["modes"]
     players = []
     for uid, user in tier_data(guild.id, "users").items():
@@ -12918,6 +12999,7 @@ def tier_web_data() -> dict:
                         "tiers": tiers, "points": sum(TIER_POINTS[t] for t in tiers.values())})
     players.sort(key=lambda p: (-p["points"], p["name"].lower()))
     return {"server": guild.name, "icon": guild.icon.url if guild.icon else "", "modes": modes,
+            "regions": tier_cfg(guild.id)["regions"],
             "players": players, "recent": tier_data(guild.id, "recent").get("list", [])}
 
 
@@ -12929,12 +13011,22 @@ async def tier_web_api(request):
     return tier_web.json_response(tier_web_data(), headers={"Cache-Control": "no-store"})
 
 
+async def tier_web_icon(request):
+    name = TIER_ICON_OF.get(request.match_info["slug"], ("sword", ""))[0]
+    png = TIER_PNG.get(name) or TIER_PNG.get("sword")
+    if not png:
+        return tier_web.Response(status=404)
+    return tier_web.Response(body=base64.b64decode("".join(png)), content_type="image/png",
+                             headers={"Cache-Control": "max-age=86400"})
+
+
 async def start_tier_web():
     port = os.getenv("WEB_PORT") or os.getenv("PORT") or os.getenv("SERVER_PORT") or "8080"
     try:
         app = tier_web.Application()
         app.router.add_get("/", tier_web_page)
         app.router.add_get("/api/tiers", tier_web_api)
+        app.router.add_get("/icon/{slug}", tier_web_icon)
         runner = tier_web.AppRunner(app, access_log=None)
         await runner.setup()
         await tier_web.TCPSite(runner, "0.0.0.0", int(port)).start()
@@ -12944,75 +13036,107 @@ async def start_tier_web():
 
 
 TIER_WEB_HTML = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>[1.21+] Minecraft PvP Community Tiers</title>
-<link href="https://fonts.googleapis.com/css2?family=Pixelify+Sans:wght@500;700&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>[1.21+] Minecraft PvP Community</title>
+<link href="https://fonts.googleapis.com/css2?family=Jersey+10&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
 <style>
-:root{color-scheme:dark;--bg:#1d2130;--stone:#2a3042;--edge:#414a66;--text:#eef0f7;--dim:#a3abc4;--gold:#f4bd45;--diamond:#62d6cf}
+:root{color-scheme:dark;--bg:#0e1815;--panel:#16241f;--line:#2d443a;--text:#ecf6f0;--dim:#95ada2;--green:#43d98a;--gold:#ffca4f}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 Figtree,system-ui,sans-serif}
-main{max-width:760px;margin:auto;padding:24px 16px 64px}
-h1,h2,.tier,.pos{font-family:'Pixelify Sans',monospace}
-h1{font-size:clamp(1.5rem,6vw,2.4rem);margin:0;display:flex;gap:12px;align-items:center}h1 img{width:48px;height:48px}
-p{color:var(--dim);margin:4px 0 20px}
-nav{display:flex;flex-wrap:wrap;gap:6px;margin:16px 0}
-button,input{font:inherit;color:inherit;background:var(--stone);border:2px solid var(--edge);padding:6px 12px}
-button{cursor:pointer}button:focus-visible,input:focus-visible{outline:2px solid var(--diamond)}
-nav button[aria-pressed=true]{background:var(--gold);border-color:var(--gold);color:#1d2130;font-weight:600}
-input{width:100%}
-#podium{display:flex;align-items:flex-end;gap:8px;margin:28px 0 12px}
-#podium button{flex:1;min-width:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;border-width:6px 2px 2px;overflow-wrap:anywhere}
-#podium img{width:64px;max-width:80%}
-.p1{order:2;height:250px;border-top-color:var(--gold)!important}.p2{order:1;height:220px;border-top-color:#cfd6e6!important}.p3{order:3;height:200px;border-top-color:#d08a55!important}
-.row{display:flex;width:100%;align-items:center;gap:12px;text-align:left;margin-top:6px}
-.row img{width:32px;height:32px}.row b{flex:1;overflow-wrap:anywhere}.pos{width:34px;color:var(--dim)}
-.tier{color:var(--diamond)}
-h2{margin:36px 0 8px}
-dialog{background:var(--stone);color:var(--text);border:3px solid var(--gold);width:min(360px,92vw);text-align:center}
-dialog::backdrop{background:#000a}dialog div{display:flex;justify-content:space-between;border-top:1px solid var(--edge);padding:6px 0}
-</style></head><body><main>
-<h1><img id="icon" alt="" hidden><span>[1.21+] Minecraft PvP Community Tiers</span></h1>
-<p id="stats">Loading rankings…</p>
-<input id="find" placeholder="Search a player" aria-label="Search a player">
-<nav id="tabs"></nav>
-<section id="podium"></section><section id="list"></section>
-<h2>Latest results</h2><section id="recent"></section>
-</main><dialog id="card"></dialog>
+a{color:inherit;text-decoration:none}h1,h2,h3,.px,.badge,.btn,nav a{font-family:'Jersey 10',monospace;font-weight:400;letter-spacing:.5px}
+header{position:sticky;top:0;z-index:2;background:#0a120f;border-bottom:3px solid var(--line);display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;padding:10px max(16px,calc(50% - 540px))}
+header .px{font-size:1.6rem;display:flex;gap:8px;align-items:center}header img{width:32px;height:32px}
+nav{display:flex;gap:18px;font-size:1.4rem}nav a.on{color:var(--green);border-bottom:3px solid}
+input,select{font:inherit;background:#000;color:var(--text);border:2px solid var(--line);padding:6px 10px}header input{margin-left:auto;min-width:180px}
+main{max-width:1112px;margin:auto;padding:16px}h1{font-size:clamp(2.8rem,9vw,5rem);line-height:.95;margin:32px 0 12px}h2{font-size:2.2rem;margin:40px 0 10px}
+.dim{color:var(--dim)}.gold{color:var(--gold)}
+.btn{display:inline-block;font-size:1.4rem;background:var(--panel);color:var(--text);border:2px solid var(--line);border-bottom-width:5px;padding:6px 18px;margin:0 8px 8px 0;cursor:pointer}
+.btn.go{background:var(--green);border-color:#238a55;color:#062113}.btn.on{border-color:var(--green)}button:focus-visible,a:focus-visible{outline:2px solid var(--gold)}
+.grid{display:grid;gap:10px;grid-template-columns:repeat(auto-fit,minmax(170px,1fr))}
+.box{background:var(--panel);border:2px solid var(--line);padding:14px}.box b.px{font-size:2.6rem;display:block;color:var(--gold)}
+.row{display:flex;width:100%;gap:12px;align-items:center;flex-wrap:wrap;background:var(--panel);border:0;border-bottom:2px solid var(--line);color:var(--text);font:inherit;text-align:left;padding:10px 14px;cursor:pointer}
+.row>img{width:34px;height:34px}.who{min-width:150px}.who small{display:block}.tags{flex:1;display:flex;flex-wrap:wrap;gap:12px}
+.tag{display:inline-flex;gap:5px;align-items:center}.tag img,.mode img{width:26px;height:26px;image-rendering:pixelated}
+.badge{padding:0 9px;font-size:1.2rem;color:#fff;background:#666f6b;border:2px solid #0006}
+.HT1{background:#b23a5c}.LT1{background:#b65c2e}.HT2{background:#a48722}.LT2{background:#5f8f2c}.HT3{background:#238a55}.LT3{background:#1f7f86}.HT4{background:#2f68ad}.LT4{background:#4b4bae}.HT5{background:#7c4aa6}
+.modes{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.modes .btn{margin:0;display:flex;gap:6px;align-items:center}
+.podium{display:flex;align-items:flex-end;gap:8px;margin:16px 0}.podium button{flex:1;min-width:0;background:var(--panel);border:2px solid var(--line);border-top-width:8px;color:var(--text);font:inherit;padding:14px 6px;cursor:pointer;overflow-wrap:anywhere}
+.podium img{height:140px;max-width:90%;object-fit:contain}.p1{order:2;padding-bottom:50px!important;border-top-color:var(--gold)!important}.p2{order:1;padding-bottom:28px!important;border-top-color:#c9d6d0!important}.p3{order:3;border-top-color:#d08a55!important}
+dialog{background:var(--panel);color:var(--text);border:3px solid var(--green);width:min(420px,94vw)}dialog::backdrop{background:#000b}dialog input,dialog select{width:100%;margin:4px 0}code{display:block;background:#000;padding:8px;margin:8px 0;overflow-wrap:anywhere}
+footer{border-top:3px solid var(--line);margin-top:48px;padding:24px 16px;text-align:center;color:var(--dim)}
+</style></head><body>
+<header><a class="px" href="#home"><img id="icon" alt="" hidden>[1.21+] Minecraft PvP Community</a>
+<nav><a href="#home">Home</a><a href="#leaderboard">Leaderboard</a><a href="#matches">Matches</a><a href="https://discord.gg/etWY7H37j" target="_blank" rel="noopener">Discord</a></nav>
+<input id="find" placeholder="Search players ( / )" aria-label="Search players"></header>
+<main id="page"><p>Loading…</p></main>
+<footer>[1.21+] Minecraft PvP Community, <a href="https://discord.gg/etWY7H37j">.gg/pvpcomm</a><br>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</footer>
+<dialog id="card"></dialog>
 <script>
-let data, mode='Overall';
+let D,mode='',region='',tier='',pg=0;
+const INVITE='https://discord.gg/etWY7H37j',ORDER=['HT1','LT1','HT2','LT2','HT3','LT3','HT4','LT4','HT5','LT5'],PTS=[60,45,30,20,10,6,4,3,2,1];
+const RANKS=[[450,'Combat Grandmaster','#ff6fa5'],[200,'Combat Master','#ffca4f'],[100,'Combat Ace','#b88cff'],[50,'Combat Specialist','#5fa8ff'],[10,'Combat Cadet','#43d98a'],[0,'Novice','#95ada2']];
 const $=id=>document.getElementById(id);
-const el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
-const pic=(kind,p,size)=>{const i=el('img');i.src=`https://mc-heads.net/${kind}/${encodeURIComponent(p.skin)}/${size}`;i.alt='';return i};
-const ORDER=['LT5','HT5','LT4','HT4','LT3','HT3','LT2','HT2','LT1','HT1'];
-const score=p=>mode==='Overall'?p.points+' pts':p.tiers[mode];
-function profile(p){
-  const d=$('card');d.replaceChildren(pic('body',p,120),el('h2','',p.name),el('p','',`Region ${p.region}, ${p.points} points, #${data.players.indexOf(p)+1} overall`));
-  for(const m of data.modes){const r=el('div');r.append(el('span','',m),el('span','tier',p.tiers[m]||'Unranked'));d.append(r)}
-  const x=el('button','','Close');x.onclick=()=>d.close();d.append(x);d.showModal();
+function h(tag,props,...kids){const n=document.createElement(tag);Object.assign(n,props||{});n.append(...kids.flat().filter(k=>k!==null&&k!==''));return n}
+const slug=m=>m.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
+const icon=m=>h('img',{src:'/icon/'+slug(m),alt:m,title:m});
+const skin=(k,p,s)=>h('img',{src:`https://mc-heads.net/${k}/${encodeURIComponent(p.skin)}/${s}`,alt:''});
+const badge=t=>h('span',{className:'badge '+t},t);
+const rank=p=>{const r=RANKS.find(x=>p.points>=x[0]),e=h('small',{},'◆ '+r[1]);e.style.color=r[2];return e};
+const tags=p=>h('span',{className:'tags'},Object.entries(p.tiers).sort((a,b)=>ORDER.indexOf(a[1])-ORDER.indexOf(b[1])).map(([m,t])=>h('span',{className:'tag'},icon(m),badge(t))));
+const row=(p,n)=>h('button',{className:'row',onclick:()=>profile(p)},h('span',{className:'px dim'},'#'+n),skin('avatar',p,34),h('span',{className:'who'},h('b',{},p.name),rank(p)),tags(p),h('b',{className:'px gold'},p.points+' pts'));
+function open_(...kids){const d=$('card');d.replaceChildren(...kids,h('button',{className:'btn',onclick:()=>d.close()},'Close'));d.showModal()}
+function profile(p){open_(skin('body',p,100),h('h2',{},p.name),rank(p),h('p',{},`${p.region} · ${p.points} points · #${D.players.indexOf(p)+1} overall`),h('p',{},tags(p)))}
+function copy(text,b){navigator.clipboard?.writeText(text).then(()=>b.textContent='Copied',()=>{})}
+function link(){
+  const ign=h('input',{placeholder:'Minecraft username',maxLength:16}),reg=h('select',{},D.regions.map(r=>h('option',{},r))),acc=h('select',{},h('option',{},'premium'),h('option',{},'cracked')),out=h('code');
+  const upd=()=>out.textContent=`/linkmc ign:${ign.value.trim()||'YourName'} region:${reg.value} account:${acc.value}`;
+  ign.oninput=reg.onchange=acc.onchange=upd;upd();
+  open_(h('h2',{},'Link Minecraft'),h('p',{},'Fill this in, copy the command and send it in our Discord.'),ign,reg,acc,out,h('button',{className:'btn go',onclick:e=>copy(out.textContent,e.target)},'Copy command'),h('a',{className:'btn',href:INVITE,target:'_blank',rel:'noopener'},'Open Discord'));
 }
-function row(p,n){const b=el('button','row');b.append(el('span','pos','#'+n),pic('avatar',p,32),el('b','',p.name),el('span','tier',score(p)));b.onclick=()=>profile(p);return b}
+const ago=t=>{const s=Date.now()/1000-t;return s<3600?Math.max(1,s/60|0)+'m ago':s<86400?(s/3600|0)+'h ago':(s/86400|0)+'d ago'};
+const test=r=>h('div',{className:'row'},icon(r.mode),h('b',{className:'who'},r.name),h('span',{className:'tags'},badge(r.tier),r.mode),h('span',{className:'dim'},[r.old&&'was '+r.old,r.region,r.tester&&'tester '+r.tester,ago(r.time)].filter(Boolean).join(' · ')));
+const modeBtns=go=>h('div',{className:'modes'},['',...D.modes].map(m=>h('button',{className:'btn'+(m===mode?' on':''),onclick:()=>{mode=m;pg=0;go()}},m?icon(m):'',m||'All modes')));
+const box=(a,b)=>h('div',{className:'box'},a,h('b',{className:'px'},b));
+function home(){
+  const given=D.players.reduce((n,p)=>n+Object.keys(p.tiers).length,0);
+  return [h('h1',{},'Prove your PvP.',h('br'),h('span',{className:'gold'},'Claim your tier.')),
+  h('p',{className:'dim'},'Test against our testers, get placed from LT5 to HT1 and climb the community leaderboard.'),
+  h('a',{className:'btn go',href:INVITE,target:'_blank',rel:'noopener'},'Join the Discord'),h('button',{className:'btn',onclick:e=>copy('.gg/pvpcomm',e.target)},'Copy .gg/pvpcomm'),h('button',{className:'btn',onclick:link},'Link Minecraft'),
+  h('div',{className:'grid'},box('Ranked players',D.players.length),box('Tiers given',given),box('Gamemodes',D.modes.length)),
+  h('h2',{},'Top 10 overall'),D.players.length?D.players.slice(0,10).map((p,i)=>row(p,i+1)):h('p',{},'No results yet.'),
+  h('h2',{},'Gamemodes'),h('div',{className:'grid'},D.modes.map(m=>h('a',{className:'box mode tag px',href:'#leaderboard',onclick:()=>{mode=m;pg=0}},icon(m),m))),
+  h('h2',{},'Latest tier tests'),D.recent.length?D.recent.slice(0,8).map(test):h('p',{},'No tests yet.'),
+  h('h2',{},'How testing works'),h('div',{className:'grid'},[['Verify','Press Verify Profile in the testing channel, or use /linkmc.'],['Queue','Pick your gamemode and join its queue.'],['Fight','A tester from your region opens your test.'],['Rank up','Your new tier appears here on its own.']].map((s,i)=>h('div',{className:'box'},h('h3',{},`${i+1}. ${s[0]}`),s[1]))),
+  h('h2',{},'Tier points'),h('div',{className:'modes'},ORDER.map((t,i)=>h('span',{className:'tag'},badge(t),PTS[i]+' pts'))),
+  h('h2',{},'Combat ranks'),h('div',{className:'grid'},RANKS.map(r=>{const b=h('div',{className:'box px'},`◆ ${r[1]}: ${r[0]}+ pts`);b.style.color=r[2];return b}))];
+}
+function board(){
+  let list=D.players.filter(p=>(!region||p.region===region)&&(!mode||p.tiers[mode])&&(!tier||(mode?p.tiers[mode]===tier:Object.values(p.tiers).includes(tier))));
+  if(mode)list.sort((a,b)=>ORDER.indexOf(a.tiers[mode])-ORDER.indexOf(b.tiers[mode])||b.points-a.points);
+  const q=$('find').value.trim().toLowerCase(),sel=(label,opts,val,set)=>h('select',{value:'',onchange:e=>{set(e.target.value);pg=0;draw()}},h('option',{value:''},label),opts.map(o=>h('option',{value:o,selected:o===val},o)));
+  const found=list.map((p,i)=>[p,i+1]).filter(([p])=>p.name.toLowerCase().includes(q)),pages=Math.max(1,Math.ceil(found.length/50));pg=Math.min(pg,pages-1);
+  const top=!q&&!pg?list.slice(0,3):[];
+  return [h('h2',{},(mode||'Overall')+' leaderboard'),modeBtns(draw),sel('All regions',D.regions,region,v=>region=v),' ',sel('All tiers',ORDER,tier,v=>tier=v),
+  h('div',{className:'podium'},top.map((p,i)=>h('button',{className:'p'+(i+1),onclick:()=>profile(p)},skin('body',p,100),h('div',{className:'px'},`#${i+1} ${p.name}`),rank(p),mode?badge(p.tiers[mode]):h('b',{className:'gold'},p.points+' pts')))),
+  found.length?found.slice(pg*50,pg*50+50).map(([p,n])=>row(p,n)):h('p',{},'No ranked players match.'),
+  pages>1?h('p',{},h('button',{className:'btn',onclick:()=>{pg=Math.max(0,pg-1);draw()}},'Previous'),`Page ${pg+1} of ${pages} `,h('button',{className:'btn',onclick:()=>{pg++;draw()}},'Next')):''];
+}
+function matches(){
+  const q=$('find').value.trim().toLowerCase(),list=D.recent.filter(r=>(!mode||r.mode===mode)&&r.name.toLowerCase().includes(q));
+  return [h('h2',{},'Matches'),modeBtns(draw),list.length?list.map(test):h('p',{},'No tier tests recorded for this mode yet.')];
+}
 function draw(){
-  $('tabs').replaceChildren(...['Overall',...data.modes].map(m=>{const b=el('button','',m);b.setAttribute('aria-pressed',m===mode);b.onclick=()=>{mode=m;draw()};return b}));
-  let all=[...data.players];
-  if(mode!=='Overall')all=all.filter(p=>p.tiers[mode]).sort((a,b)=>ORDER.indexOf(b.tiers[mode])-ORDER.indexOf(a.tiers[mode])||b.points-a.points);
-  const q=$('find').value.trim().toLowerCase();
-  const top=q?[]:all.slice(0,3);
-  $('podium').replaceChildren(...top.map((p,i)=>{const b=el('button','p'+(i+1));b.append(pic('body',p,64),el('b','',`#${i+1} ${p.name}`),el('span','tier',score(p)));b.onclick=()=>profile(p);return b}));
-  const rest=q?all.filter(p=>p.name.toLowerCase().includes(q)).slice(0,25).map(p=>row(p,all.indexOf(p)+1)):all.slice(3,10).map((p,i)=>row(p,i+4));
-  $('list').replaceChildren(...rest);
-  if(!all.length||(q&&!rest.length))$('list').replaceChildren(el('p','',q?'No ranked player has that name.':'No results yet. Finish a tier test and it appears here.'));
+  if(!D)return;const view={'#leaderboard':board,'#matches':matches}[location.hash]||home;
+  $('page').replaceChildren(...view().flat().filter(x=>x!==''));
+  document.querySelectorAll('nav a').forEach(a=>a.className=a.getAttribute('href')===(location.hash||'#home')?'on':'');
 }
 async function load(){
-  try{
-    data=await (await fetch('/api/tiers')).json();
-    if(mode!=='Overall'&&!data.modes.includes(mode))mode='Overall';
-        if(data.icon){$('icon').src=data.icon;$('icon').hidden=false}
-    $('stats').textContent=`${data.players.length} ranked players across ${data.modes.length} game modes`;
-    $('recent').replaceChildren(...data.recent.map(r=>el('p','',`${r.name}: ${r.mode}, ${r.old} to ${r.tier} (${new Date(r.time*1000).toLocaleDateString()})`)));
-    draw();
-  }catch(e){$('stats').textContent='Could not load rankings. Retrying shortly.'}
+  try{const next=await (await fetch('/api/tiers')).json(),changed=JSON.stringify(next)!==JSON.stringify(D);D=next;
+    if(D.icon){$('icon').src=D.icon;$('icon').hidden=false}if(changed)draw();
+  }catch(e){if(!D)$('page').textContent='Could not load rankings. Retrying shortly.'}
 }
-$('find').oninput=()=>data&&draw();
+onhashchange=()=>{draw();scrollTo(0,0)};
+$('find').oninput=()=>{if($('find').value&&location.hash!=='#leaderboard'&&location.hash!=='#matches')location.hash='leaderboard';else draw()};
+addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT/.test(document.activeElement.tagName)){e.preventDefault();$('find').focus()}});
 load();setInterval(load,20000);
 </script></body></html>
 """
@@ -13071,7 +13195,9 @@ HELP_PAGES = {
         ("greetset", "", "Welcome, leave and boost menu"), ("greettest", "[welcome|leave|boost]", "Send a test message"),
         ("greetoff", "[welcome|leave|boost]", "Turn a message off")]),
     "Setup": ("\u2699\uFE0F", [
-        ("settrophy", "<emoji>", "Trophy of tier results"), ("tierresultarrow", "<emoji>", "Arrow of tier results"),
+        ("linkmc", "<ign> <region>", "Link your Minecraft name"), ("settrophy", "<emoji>", "Trophy of tier results"), ("tierreset", "confirm [@user]", "Delete tier ranks (owners, whitelist)"),
+        ("tierreset wl", "add|remove|list [@user]", "Whitelist (owners)"),
+        ("tierresultarrow", "<emoji>", "Arrow of tier results"),
         ("embed", "[color: #hex] msg: <text>", "Send embed"), ("announce", "<message>", "Announce"),
         ("announceset", "<#channel> <@role>", "Announce setup"),
         ("rolelogs", "<#channel>", "Promote and demote logs"), ("prefix", "<new>", "Change prefix"),

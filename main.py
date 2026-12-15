@@ -12014,6 +12014,214 @@ def tier_queue_card(guild: discord.Guild, mode: str) -> tuple:
     return embed, view
 
 
+TIER_QUEUE_LIMIT = 30  # players that can wait in one gamemode queue
+TIER_MAX_TESTERS = 3  # testers that can test one gamemode at the same time
+TIER_BRAND = "PvP Community"  # small name in the corner of the queue card
+_FACE_CACHE: dict = {}  # (name, cracked, parity) -> (time made, skin png or None)
+TIER_CARD_LOCKS: dict = {}
+
+
+async def tier_skin(ign: str, account: str, user_id: int):
+    """Skin png of a player: premium names get their own skin, cracked or unknown names get Steve or Alex."""
+    cracked = "crack" in (account or "").lower() or not re.fullmatch(r"\w{1,16}", ign or "", re.ASCII)
+    key = (ign.lower(), cracked, user_id % 2 if cracked else 0)
+    hit = _FACE_CACHE.get(key)
+    if hit and time.time() - hit[0] < (1800 if hit[1] else 300):
+        return hit[1]
+    skin = None
+    if not cracked:
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+                async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
+                    if response.status == 200:
+                        skin, _ = await skin_texture((await response.json())["id"])
+        except Exception as error:
+            print(f"Queue skin {ign}: {error!r}")
+    found = skin is not None
+    if skin is None:
+        skin, _ = await default_skin(bool(user_id % 2))
+    if len(_FACE_CACHE) > 200:
+        _FACE_CACHE.pop(next(iter(_FACE_CACHE)))
+    _FACE_CACHE[key] = (time.time() if found or cracked else time.time() - 1500, skin)
+    return skin
+
+
+def _card_font(size: int):
+    from PIL import ImageFont
+    for name in ("DejaVuSans-Bold.ttf", "Inter-Bold.otf", "LiberationSans-Bold.ttf", "arialbd.ttf", "Arial Bold.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except OSError:
+            pass
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:
+        return ImageFont.load_default()
+
+
+def _card_face(skin, size: int):
+    """The face (with the hat layer) of a skin, scaled up without blurring."""
+    from PIL import Image
+    try:
+        sheet = Image.open(io.BytesIO(skin)).convert("RGBA")
+        face = sheet.crop((8, 8, 16, 16))
+        face.alpha_composite(sheet.crop((40, 8, 48, 16)))
+        return face.convert("RGB").resize((size, size), Image.NEAREST)
+    except Exception:
+        return Image.new("RGB", (size, size), (70, 76, 96))
+
+
+def _card_ago(stamp) -> str:
+    minutes = max(0, int(time.time() - (stamp or time.time())) // 60)
+    return "<1m" if minutes < 1 else f"{minutes}m" if minutes < 60 else f"{minutes // 60}h {minutes % 60}m"
+
+
+def render_queue_png(info: dict) -> bytes:
+    """The 1200x600 queue card: mode, status, tester faces on the left, the line with faces on the right."""
+    from PIL import Image, ImageDraw
+    W, H, ACCENT = 1200, 600, (192, 132, 252)
+    corner = Image.new("RGB", (2, 2), (42, 32, 62))
+    corner.putpixel((1, 1), (10, 10, 20))
+    corner.putpixel((1, 0), (26, 21, 40))
+    corner.putpixel((0, 1), (24, 20, 38))
+    card = corner.resize((W, H), getattr(Image, "Resampling", Image).BILINEAR)
+    d = ImageDraw.Draw(card)
+    d.rectangle((0, 0, W, 8), fill=ACCENT)
+
+    def text(xy, value, size, fill, anchor="la"):
+        d.text(xy, value, font=_card_font(size), fill=fill, anchor=anchor)
+
+    def width(value, size):
+        return d.textlength(value, font=_card_font(size))
+
+    def clip(value, size, room):
+        if width(value, size) <= room:
+            return value
+        while value and width(value + "…", size) > room:
+            value = value[:-1]
+        return value + "…"
+
+    status = info["status"]
+    tone = {"open": (74, 222, 128), "full": (239, 83, 90), "closed": (148, 156, 176)}[status]
+    label = {"open": f"OPEN · {info['limit'] - info['count']} SPOTS LEFT",
+             "full": "FULL · ALL SPOTS TAKEN", "closed": "CLOSED · NO TESTER ONLINE"}[status]
+    pill_w = int(width(label, 20)) + 66
+    d.rounded_rectangle((56, 50, 56 + pill_w, 84), radius=17, fill=tuple(c // 5 + 24 for c in tone))
+    d.ellipse((72, 62, 82, 72), fill=tone)
+    text((94, 67), label, 20, tone, "lm")
+
+    size = 112
+    while width(info["name"], size) > 540 and size > 40:
+        size -= 4
+    text((52, 88), info["name"], size, (234, 238, 248))
+    icon = info.get("icon")
+    if icon:
+        try:
+            pic = Image.open(io.BytesIO(base64.b64decode(icon))).convert("RGBA").resize((88, 88), Image.NEAREST)
+            x = int(52 + width(info["name"], size) + 24)
+            if x + 88 <= 700:
+                card.paste(pic, (x, 100 + size // 4), pic)
+        except Exception:
+            pass
+    regions = " + ".join(info["regions"]) if info["regions"] else "No tester online"
+    sub = f"{regions} players only · {info['count']}/{info['limit']} spots" if info["regions"] else regions
+    text((56, 224), clip(sub, 26, 620), 26, ACCENT)
+
+    testers = info["testers"]
+    if len(testers) == 1:
+        name, region, skin = testers[0]
+        d.rounded_rectangle((48, 282, 216, 450), radius=22, outline=ACCENT, width=4)
+        card.paste(_card_face(skin, 152), (56, 290))
+        text((238, 330), f"TESTER · {region}", 16, (140, 146, 168))
+        text((238, 372), clip(name, 44, 450), 44, (234, 238, 248), "lm")
+        text((238, 404), "Press Join Queue below. Your tester", 20, (140, 146, 168))
+        text((238, 430), "will tell you which server to join.", 20, (140, 146, 168))
+    elif testers:
+        text((56, 268), f"TESTERS · {len(testers)}", 16, (140, 146, 168))
+        for n, (name, region, skin) in enumerate(testers):
+            y = 296 + n * 82
+            d.rounded_rectangle((52, y, 124, y + 72), radius=14, outline=ACCENT, width=3)
+            card.paste(_card_face(skin, 64), (56, y + 4))
+            text((146, y + 24), clip(name, 32, 470), 32, (234, 238, 248), "lm")
+            text((146, y + 54), f"{region} tester", 18, (140, 146, 168), "lm")
+    else:
+        text((56, 300), "Waiting for a tester to start.", 24, (140, 146, 168))
+    text((56, 560), TIER_BRAND, 20, (140, 146, 168), "lm")
+
+    d.rounded_rectangle((720, 50, 1152, 550), radius=22, fill=(18, 24, 40), outline=(40, 48, 70), width=2)
+    text((748, 88), "IN LINE", 18, (140, 146, 168), "lm")
+    text((1124, 88), f"{info['count']}/{info['limit']}", 26, ACCENT, "rm")
+    players, rows = info["players"], 7
+    shown = players[:rows - 1] if info["count"] > rows else players[:rows]
+    for n, (name, stamp, skin) in enumerate(shown):
+        y = 116 + n * 58
+        d.rounded_rectangle((736, y, 1136, y + 52), radius=12, fill=(46, 36, 74) if n == 0 else (21, 29, 46))
+        text((750, y + 26), f"#{n + 1}", 20, ACCENT if n == 0 else (140, 146, 168), "lm")
+        card.paste(_card_face(skin, 36), (798, y + 8))
+        text((848, y + 26), clip(name, 22, 236), 22, (234, 238, 248), "lm")
+        text((1122, y + 26), _card_ago(stamp), 18, (140, 146, 168), "rm")
+    if not players:
+        text((936, 320), "Nobody is in line", 22, (110, 118, 140), "mm")
+    elif info["count"] > rows:
+        text((936, 116 + (rows - 1) * 58 + 26), f"+{info['count'] - len(shown)} more waiting", 20, ACCENT, "mm")
+
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, W - 1, H - 1), radius=28, fill=255)
+    card = card.convert("RGBA")
+    card.putalpha(mask)
+    out = io.BytesIO()
+    card.save(out, "PNG")
+    return out.getvalue()
+
+
+async def tier_queue_image(guild: discord.Guild, mode: str):
+    """PNG bytes of the queue card of one mode, or None when Pillow is missing (the text card is used then)."""
+    entry = tier_data(guild.id, "queue").get(mode, {})
+    users, joined = tier_data(guild.id, "users"), entry.get("joined", {})
+    testers, waiting = entry.get("testers", {}), entry.get("queue", [])
+
+    async def look(uid: int, fallback: str):
+        user = users.get(str(uid), {})
+        member = guild.get_member(int(uid))
+        name = user.get("ign") or (member.display_name if member else fallback)
+        return name, await tier_skin(name, user.get("account", "") if user.get("ign") else "cracked", int(uid))
+
+    tester_ids, player_ids = list(testers)[:TIER_MAX_TESTERS], waiting[:7]
+    found = await asyncio.gather(*(look(int(t), "Tester") for t in tester_ids), *(look(u, "Player") for u in player_ids))
+    tester_rows = [(found[n][0], testers[t], found[n][1]) for n, t in enumerate(tester_ids)]
+    player_rows = [(found[len(tester_ids) + n][0], joined.get(str(u)) or entry.get("opened_at"),
+                    found[len(tester_ids) + n][1]) for n, u in enumerate(player_ids)]
+    regions = list(dict.fromkeys(testers.values()))
+    status = "closed" if not testers else "full" if len(waiting) >= TIER_QUEUE_LIMIT else "open"
+    icon = TIER_PNG.get(TIER_ICON_OF.get(tier_slug(mode), ("",))[0])
+    info = {"name": TIER_SHORT.get(mode, mode).upper(), "status": status, "regions": regions, "count": len(waiting),
+            "limit": TIER_QUEUE_LIMIT, "testers": tester_rows, "players": player_rows, "icon": icon}
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, render_queue_png, info)
+    except ImportError:
+        return None
+    except Exception as error:
+        print(f"Queue card {mode}: {error!r}")
+        return None
+
+
+@bot.listen("on_ready")
+async def tier_card_clock():
+    """Redraws the cards that have a line every two minutes so the waiting times stay right."""
+    if getattr(bot, "_tier_clock", False):
+        return
+    bot._tier_clock = True
+    while not bot.is_closed():
+        await asyncio.sleep(120)
+        for guild in bot.guilds:
+            for mode, entry in tier_data(guild.id, "queue").items():
+                if entry.get("testers") and entry.get("queue") and mode in tier_cfg(guild.id)["modes"]:
+                    try:
+                        await tier_refresh(guild, mode)
+                    except Exception as error:
+                        print(f"Queue clock {mode}: {error!r}")
+
+
 TIER_DESK_LOCKS: dict = {}
 
 
@@ -12099,17 +12307,24 @@ async def tier_refresh(guild: discord.Guild, mode: str):
         await tier_desk_refresh(guild, mode)
     except discord.HTTPException as error:  # the public card must still work
         print(f"Tester panel: {error!r}")
-    embed, view = tier_queue_card(guild, mode)
-    saved = tier_data(guild.id, "queue")[mode].get("message")
-    if saved:
-        try:
-            return await channel.get_partial_message(saved).edit(embed=embed, view=view)
-        except discord.NotFound:
-            pass
-    message = await channel.send(embed=embed, view=view)
-    data = tier_data(guild.id, "queue")
-    data[mode]["message"] = message.id
-    tier_save(guild.id, "queue", data)
+    async with TIER_CARD_LOCKS.setdefault((guild.id, mode), asyncio.Lock()):  # the newest state always wins
+        embed, view = tier_queue_card(guild, mode)
+        png = await tier_queue_image(guild, mode)
+        if png:  # the card is one picture, the buttons stay under it
+            embed = discord.Embed(color=NO_LINE)
+            embed.set_image(url="attachment://queue.png")
+        saved = tier_data(guild.id, "queue")[mode].get("message")
+        if saved:
+            try:
+                return await channel.get_partial_message(saved).edit(
+                    embed=embed, view=view, attachments=[discord.File(io.BytesIO(png), "queue.png")] if png else [])
+            except discord.NotFound:
+                pass
+        message = await channel.send(embed=embed, view=view,
+                                     **({"file": discord.File(io.BytesIO(png), "queue.png")} if png else {}))
+        data = tier_data(guild.id, "queue")
+        data[mode]["message"] = message.id
+        tier_save(guild.id, "queue", data)
 
 
 async def tier_unqueue(member: discord.Member, mode: str, keep_access: bool = False) -> bool:
@@ -12118,6 +12333,7 @@ async def tier_unqueue(member: discord.Member, mode: str, keep_access: bool = Fa
     if member.id not in entry.get("queue", []):
         return False
     entry["queue"].remove(member.id)
+    entry.get("joined", {}).pop(str(member.id), None)
     tier_save(member.guild.id, "queue", data)
     role = member.guild.get_role(entry.get("role", 0))
     if role and not keep_access:
@@ -12856,7 +13072,10 @@ async def tier_action(interaction: discord.Interaction, action: str, arg: str):
             queue = entry.setdefault("queue", [])
             if member.id in queue:
                 return await say(interaction, "You are already in the queue.")
+            if len(queue) >= TIER_QUEUE_LIMIT:
+                return await say(interaction, f"The {mode} queue is full ({TIER_QUEUE_LIMIT}/{TIER_QUEUE_LIMIT}). Try again soon.")
             queue.append(member.id)
+            entry.setdefault("joined", {})[str(member.id)] = int(time.time())
             tier_save(guild.id, "queue", data)
         await say(interaction, "You joined the queue.")
         return await tier_match(guild, mode)
@@ -12877,6 +13096,9 @@ async def tier_action(interaction: discord.Interaction, action: str, arg: str):
         async def chosen(i):
             mode, region = tier_mode(cfg, arg), i.data["values"][0]
             await i.response.defer(ephemeral=True)
+            now = tier_data(guild.id, "queue").get(mode, {}).get("testers", {})
+            if str(member.id) not in now and len(now) >= TIER_MAX_TESTERS:
+                return await say(i, f"{mode} already has {TIER_MAX_TESTERS} testers online (the maximum).")
             _, role = await tier_waitlist(guild, mode)
             data = tier_data(guild.id, "queue")
             data[mode].setdefault("testers", {})[str(member.id)] = region
@@ -12909,7 +13131,7 @@ async def tier_action(interaction: discord.Interaction, action: str, arg: str):
         if entry.get("testers", {}).pop(str(member.id), None) is None:
             return await say(interaction, f"You are not testing {mode}.")
         if not entry["testers"]:  # the last tester left: the session is over
-            entry.update(queue=[], lines={}, closed_at=int(time.time()))
+            entry.update(queue=[], lines={}, joined={}, closed_at=int(time.time()))
         tier_save(guild.id, "queue", data)
         tier_balance(guild.id, mode, redeal=True)
         await tier_unannounce(guild, mode, member.id)

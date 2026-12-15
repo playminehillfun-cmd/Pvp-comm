@@ -12233,6 +12233,101 @@ async def tier_card_clock():
                         print(f"Queue clock {mode}: {error!r}")
 
 
+TIER_MSG_DEFAULT = {"title": "## {icon} {mode} Waitlist",
+                    "description": "Press **Join Queue** below to get tested. Your tester will tell you which server to join.",
+                    "bottom": "-# " + TIER_BRAND}
+
+
+def tier_msg_texts(guild: discord.Guild, mode: str, raw: bool = False) -> dict:
+    """Title, description and bottom text of one waitlist card (edited with the waitlistmsg command)."""
+    saved = tier_data(guild.id, "queue").get(mode, {}).get("msg", {})
+    texts = {key: saved.get(key, default) for key, default in TIER_MSG_DEFAULT.items()}
+    if raw:
+        return texts
+    return {key: value.replace("{mode}", TIER_SHORT.get(mode, mode)).replace("{icon}", tier_icon(mode)).strip()
+            for key, value in texts.items()}
+
+
+def tier_card_layout(guild: discord.Guild, mode: str, online: bool) -> discord.ui.LayoutView:
+    texts, slug = tier_msg_texts(guild, mode), tier_slug(mode)
+    card = discord.ui.Container(accent_colour=discord.Colour(TIER_COLOR))
+    for key in ("title", "description"):
+        if texts[key]:
+            card.add_item(discord.ui.TextDisplay(texts[key]))
+    card.add_item(image_gallery("attachment://queue.png"))
+    if online:
+        card.add_item(discord.ui.ActionRow(tier_button("Join Queue", f"tier:join:{slug}", discord.ButtonStyle.primary),
+                                           tier_button("Leave Queue", f"tier:leave:{slug}", discord.ButtonStyle.danger)))
+    if texts["bottom"]:
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay(texts["bottom"]))
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(card)
+    return layout
+
+
+class WaitlistMsgModal(discord.ui.Modal, title="Waitlist Message"):
+    def __init__(self, modes: list, current: dict):
+        super().__init__()
+        self.modes = modes
+        self.fields = {}
+        for key, label in (("title", "Title"), ("description", "Description"), ("bottom", "Bottom text")):
+            box = discord.ui.TextInput(label=f"{label} (empty = hide it)"[:45], style=discord.TextStyle.paragraph,
+                                       required=False, default=current[key][:1500], max_length=1500,
+                                       placeholder="{mode} and {icon} are replaced")
+            self.fields[key] = box
+            self.add_item(box)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        values = {key: use_server_emojis(box.value.replace("\r\n", "\n").strip(), guild) for key, box in self.fields.items()}
+        data = tier_data(guild.id, "queue")
+        for mode in self.modes:
+            data.setdefault(mode, {})["msg"] = dict(values)
+        tier_save(guild.id, "queue", data)
+        for mode in self.modes:
+            if data[mode].get("message"):
+                try:
+                    await tier_refresh(guild, mode)
+                except Exception as error:
+                    print(f"Waitlist message {mode}: {error!r}")
+        await say(interaction, f"Saved for {', '.join(self.modes) if len(self.modes) < 4 else 'all waitlists'}.")
+
+
+class WaitlistMsgView(discord.ui.View):
+    def __init__(self, author_id: int, modes: list):
+        super().__init__(timeout=300)
+        self.author_id, self.modes = author_id, modes
+
+    @discord.ui.button(label="Edit Title, Description, Bottom", style=discord.ButtonStyle.primary)
+    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.author_id:
+            return await say(interaction, "Only the person who used the command can edit this.")
+        await interaction.response.send_modal(
+            WaitlistMsgModal(self.modes, tier_msg_texts(interaction.guild, self.modes[0], raw=True)))
+
+
+@bot.command(name="waitlistmsg")
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def waitlistmsg(ctx: commands.Context, *, name: str = ""):
+    """!waitlistmsg <waitlist name or all>: opens a menu to edit the title, description and bottom text of the card."""
+    modes = tier_cfg(ctx.guild.id)["modes"]
+    key = name.strip().lower()
+    if key == "all":
+        chosen = list(modes)
+    else:
+        chosen = [m for m in modes if key in (m.lower(), tier_slug(m), TIER_SHORT.get(m, m).lower())]
+        chosen = chosen or [m for m in modes if key and (m.lower().startswith(key) or tier_slug(m).startswith(key))][:1]
+    if not chosen:
+        return await ctx.send(st(f"Use `{current_prefix(ctx.guild)}waitlistmsg <name>` with one of: {', '.join(modes)} "
+                                 "(or `all` for every waitlist)."))
+    await ctx.send(st(f"Editing the card message of **{'all waitlists' if key == 'all' else chosen[0]}**. "
+                      "{mode} and {icon} in the text are replaced by the gamemode name and icon."),
+                   view=WaitlistMsgView(ctx.author.id, chosen))
+
+
 TIER_DESK_LOCKS: dict = {}
 
 
@@ -12321,20 +12416,38 @@ async def tier_refresh(guild: discord.Guild, mode: str):
     async with TIER_CARD_LOCKS.setdefault((guild.id, mode), asyncio.Lock()):  # the newest state always wins
         embed, view = tier_queue_card(guild, mode)
         png = await tier_queue_image(guild, mode)
-        saved = tier_data(guild.id, "queue")[mode].get("message")
-        if saved:
-            try:
-                if png:  # the card is just the picture (no embed), the buttons stay under it
+        entry = tier_data(guild.id, "queue")[mode]
+        saved, is_card = entry.get("message"), bool(entry.get("v2"))
+        if png:  # a card: title, description, the picture, buttons and bottom text in one container
+            layout = tier_card_layout(guild, mode, bool(entry.get("testers")))
+            if saved and is_card:
+                try:
                     return await channel.get_partial_message(saved).edit(
-                        content=None, embed=None, view=view, attachments=[discord.File(io.BytesIO(png), "queue.png")])
-                return await channel.get_partial_message(saved).edit(embed=embed, view=view, attachments=[])
+                        view=layout, attachments=[discord.File(io.BytesIO(png), "queue.png")])
+                except discord.NotFound:
+                    pass
+            message = None
+        elif saved and not is_card:
+            try:
+                return await channel.get_partial_message(saved).edit(embed=embed, view=view)
             except discord.NotFound:
+                saved = None
+        if saved and message_replace_needed(png, is_card):  # an old embed message cannot turn into a card (or back)
+            try:
+                await channel.get_partial_message(saved).delete()
+            except discord.HTTPException:
                 pass
-        message = await (channel.send(view=view, file=discord.File(io.BytesIO(png), "queue.png")) if png
-                         else channel.send(embed=embed, view=view))
+        if png:
+            message = await channel.send(view=layout, file=discord.File(io.BytesIO(png), "queue.png"))
+        else:
+            message = await channel.send(embed=embed, view=view)
         data = tier_data(guild.id, "queue")
-        data[mode]["message"] = message.id
+        data[mode]["message"], data[mode]["v2"] = message.id, bool(png)
         tier_save(guild.id, "queue", data)
+
+
+def message_replace_needed(png, is_card: bool) -> bool:
+    return bool(png) != is_card
 
 
 async def tier_unqueue(member: discord.Member, mode: str, keep_access: bool = False) -> bool:

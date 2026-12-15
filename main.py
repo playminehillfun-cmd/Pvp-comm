@@ -12248,7 +12248,7 @@ def blue_arrow() -> str:
     return tier_mark(TIER_ARROW, "\u279C")
 
 
-# ---- 3D skin renderer (pure python, no Pillow needed): renders a Minecraft skin in a Dab pose ----
+# ---- 3D skin renderer (pure python, no Pillow needed): renders a Minecraft skin as a red "skin card" ----
 import math  # noqa: E402
 import struct  # noqa: E402
 import zlib  # noqa: E402
@@ -12381,99 +12381,234 @@ def _rot(vec, rx, ry, rz):
     return (x, y, z)
 
 
-DAB_POSE = {  # seated-on-crate pose; rotations in degrees (x, y, z) per body part
-    "body": (0, 0, -12), "head": (5, -12, -8),
-    "armR": (-72, 8, -18), "armL": (-42, -8, 32),
-    "legR": (72, -8, 8), "legL": (88, 5, -5),
+CARD_SIZE = 1080  # edge of the square skin card in pixels (lower it, for example 720, for a faster render)
+CARD_CENTER = (568, 567)  # where the middle of the character sits on the 1080px card
+CARD_SCALE = 11.8  # pixels per skin pixel on the 1080px card
+CARD_CAMERA = (10, -4, 0)  # camera tilt in degrees (x, y, z)
+CARD_DEPTH = 220  # camera distance in skin pixels: smaller means stronger perspective
+CARD_POSE = {  # rotations in degrees (x, y, z) per body part: both arms up, head tilted, one leg forward
+    "armR": (10, 0, -140), "armL": (14, 0, 140), "legR": (36, 0, 0), "legL": (-24, 0, 0), "head": (4, -6, -10),
 }
+CARD_LIGHT = (-0.35, 0.55, 0.76)  # direction the shading light comes from
+CARD_AMBIENT = 0.6  # how bright the faces are that the light does not reach
+CARD_SHADOW = (0.43, -0.9)  # floor shadow: sideways and backwards shift per skin pixel of height
+CARD_SHADOW_ALPHA = 0.45
+CARD_GRADIENT = (  # distance from the middle of the 1080px card -> red, green, blue of the red background
+    (0, (110, 24, 24)), (90, (107, 23, 23)), (150, (99, 21, 21)), (210, (89, 18, 18)), (270, (78, 15, 15)),
+    (330, (68, 12, 12)), (390, (58, 10, 10)), (450, (50, 8, 9)), (510, (43, 7, 8)), (570, (36, 6, 7)),
+    (630, (28, 5, 6)), (690, (21, 4, 5)), (750, (14, 2, 3)), (810, (11, 2, 3)),
+)
+CARD_LOGO_POS = (993, 992)  # top-left of the wolf logo on the 1080px card; set CARD_LOGO to "" to leave it off
+CARD_LOGO = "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"
 
 
-def render_dab(skin_png: bytes, slim: bool = False, out_w: int = 240, out_h: int = 320) -> bytes:
-    """Render the skin in the seated-on-crate tier-result pose; returns a transparent PNG."""
+def png_encode_rgb(width: int, height: int, raw: bytes) -> bytes:
+    """PNG from raw RGB bytes, one filter byte (0) in front of every row."""
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+def _gradient_colour(d: float) -> bytes:
+    prev = CARD_GRADIENT[0]
+    for knot in CARD_GRADIENT[1:]:
+        if d <= knot[0]:
+            f = (d - prev[0]) / (knot[0] - prev[0])
+            return bytes(int(round(a + (b - a) * f)) for a, b in zip(prev[1], knot[1]))
+        prev = knot
+    return bytes(prev[1])
+
+
+def _card_background(size: int):
+    """Rows (bytearrays of RGB) of the dark red radial background."""
+    k = 1080 / size
+    cx, cy = 540 / k, 430 / k
+    far = math.hypot(max(cx, size - cx), max(cy, size - cy)) ** 2
+    shift = max(0, int(math.ceil(math.log2(max(far, 1) / 4096))))
+    lut = [_gradient_colour(math.sqrt((i + 0.5) * (1 << shift)) * k) for i in range((int(far) >> shift) + 2)]
+    dx2 = [(x + 0.5 - cx) ** 2 for x in range(size)]
+    rows = []
+    for y in range(size):
+        dy2 = (y + 0.5 - cy) ** 2
+        rows.append(bytearray(b"".join([lut[int(d + dy2) >> shift] for d in dx2])))
+    return rows
+
+
+def _spans(p0x, p0y, ax, ay, bx, by, width, height):
+    """Rows of the parallelogram p0 + s*a + t*b: yields (row, first x, end x, s, t, ds per x, dt per x)."""
+    det = ax * by - ay * bx
+    if abs(det) < 1e-9:
+        return
+    pts = ((p0x, p0y), (p0x + ax, p0y + ay), (p0x + ax + bx, p0y + ay + by), (p0x + bx, p0y + by))
+    ymin, ymax = min(p[1] for p in pts), max(p[1] for p in pts)
+    top = max(0, int(math.ceil(ymin - 1.0)))
+    bottom = min(height, int(math.ceil(ymax)) + 1)
+    for py in range(top, bottom):
+        yc = py + 0.5
+        ye = min(max(yc, ymin + 1e-6), ymax - 1e-6)  # one extra row each way closes seams between faces
+        xl, xr = 1e18, -1e18
+        for i in range(4):
+            (x1, y1), (x2, y2) = pts[i], pts[(i + 1) % 4]
+            if (y1 <= ye < y2) or (y2 <= ye < y1):
+                x = x1 + (ye - y1) * (x2 - x1) / (y2 - y1)
+                xl, xr = min(xl, x), max(xr, x)
+        if xr < xl:
+            continue
+        px0, px1 = max(0, int(math.ceil(xl - 1.0))), min(width, int(math.ceil(xr)) + 1)
+        if px1 <= px0:
+            continue
+        dx, dy = px0 + 0.5 - p0x, yc - p0y
+        yield py, px0, px1, (dx * by - dy * bx) / det, (ax * dy - ay * dx) / det, by / det, -ay / det
+
+
+def _card_logo(rows, size: int):
+    """Blend the wolf logo into the bottom right corner."""
+    if not CARD_LOGO:
+        return
+    lw, lh, logo = png_decode(base64.b64decode(CARD_LOGO))
+    k = size / 1080
+    lx, ly = int(round(CARD_LOGO_POS[0] * k)), int(round(CARD_LOGO_POS[1] * k))
+    for y in range(max(1, int(lh * k))):
+        if not 0 <= ly + y < size:
+            continue
+        sy = min(lh - 1.0, max(0.0, (y + 0.5) / k - 0.5))
+        y0 = int(sy)
+        y1, fy = min(lh - 1, y0 + 1), sy - y0
+        row = rows[ly + y]
+        for x in range(max(1, int(lw * k))):
+            if not 0 <= lx + x < size:
+                continue
+            sx = min(lw - 1.0, max(0.0, (x + 0.5) / k - 0.5))
+            x0 = int(sx)
+            x1, fx = min(lw - 1, x0 + 1), sx - x0
+            px = [logo[y0][x0], logo[y0][x1], logo[y1][x0], logo[y1][x1]]
+            w = [(1 - fx) * (1 - fy), fx * (1 - fy), (1 - fx) * fy, fx * fy]
+            alpha = sum(p[3] * q for p, q in zip(px, w)) / 255
+            if alpha <= 0:
+                continue
+            j = (lx + x) * 3
+            for c in range(3):
+                colour = sum(p[c] * p[3] * q for p, q in zip(px, w)) / (alpha * 255)
+                row[j + c] = int(round(colour * alpha + row[j + c] * (1 - alpha)))
+
+
+def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE) -> bytes:
+    """The skin as a square card: red gradient, both arms up, floor shadow and the wolf logo. Returns a PNG."""
     tex = _skin_pixels(skin_png)
     aw = 3 if slim else 4
     rad = math.radians
+    k = size / 1080
     parts = [  # name, pivot, centre offset from pivot, size, uv, overlay uv
         ("legR", (-2, 12, 0), (0, -6, 0), (4, 12, 4), (0, 16), (0, 32)),
         ("legL", (2, 12, 0), (0, -6, 0), (4, 12, 4), (16, 48), (0, 48)),
         ("body", (0, 24, 0), (0, -6, 0), (8, 12, 4), (16, 16), (16, 32)),
-        ("armR", (-4 - aw / 2, 22, 0), (0, -4, 0), (aw, 12, 4), (40, 16), (40, 32)),
-        ("armL", (4 + aw / 2, 22, 0), (0, -4, 0), (aw, 12, 4), (32, 48), (48, 48)),
+        ("armR", (-4 - aw / 2, 20.5, 0), (0, -4, 0), (aw, 12, 4), (40, 16), (40, 32)),
+        ("armL", (4 + aw / 2, 20.5, 0), (0, -4, 0), (aw, 12, 4), (32, 48), (48, 48)),
         ("head", (0, 24, 0), (0, 4, 0), (8, 8, 8), (0, 0), (32, 0)),
     ]
-    cam = (rad(8), rad(-18), 0)
+    cam = tuple(rad(a) for a in CARD_CAMERA)
     ss = 2
-    W, H = out_w * ss, out_h * ss
-    scale = 7.6 * ss
-    ox, oy = W / 2, H * 0.53
-    polys = []
-    for name, pivot, centre, size, uv, ov in parts:
-        rot = tuple(rad(a) for a in DAB_POSE.get(name, (0, 0, 0)))
-        for base, grow in ((uv, 0.0), (ov, 0.5 if name == "head" else 0.25)):
-            geo = tuple(n + grow * 2 for n in size)
-            for o, a, b, rect in _faces(centre, geo, size, base):
-                o = _rot(o, *rot)
-                o = _rot((o[0] + pivot[0], o[1] + pivot[1] - 16, o[2] + pivot[2]), *cam)
-                a, b = _rot(_rot(a, *rot), *cam), _rot(_rot(b, *rot), *cam)
-                if b[0] * a[1] - b[1] * a[0] <= 0:  # facing away from the camera
+    cx0, cy0, cx1, cy1 = (int(v * k) for v in (330, 330, 870, 800))  # window around the figure and its shadow
+    W, H = (cx1 - cx0) * ss, (cy1 - cy0) * ss
+    scale = CARD_SCALE * k * ss
+    ox, oy = (CARD_CENTER[0] * k - cx0) * ss, (CARD_CENTER[1] * k - cy0) * ss
+    norm = math.sqrt(sum(v * v for v in CARD_LIGHT))
+    light = tuple(v / norm for v in CARD_LIGHT)
+
+    def view(p):  # point -> screen position and depth
+        x, y, z = _rot(p, *cam)
+        f = CARD_DEPTH / (CARD_DEPTH - z)  # nearer parts look bigger
+        return ox + x * scale * f, oy - y * scale * f, z
+
+    polys, casters = [], []
+    for name, pivot, centre, dims, uv, ov in parts:
+        rot = tuple(rad(a) for a in CARD_POSE.get(name, (0, 0, 0)))
+        for layer, (base, grow) in enumerate(((uv, 0.0), (ov, 0.5 if name == "head" else 0.25))):
+            geo = tuple(n + grow * 2 for n in dims)
+            for o, a, b, rect in _faces(centre, geo, dims, base):
+                o, a, b = _rot(o, *rot), _rot(a, *rot), _rot(b, *rot)
+                o = (o[0] + pivot[0], o[1] + pivot[1] - 16, o[2] + pivot[2])
+                if layer == 0:
+                    casters.append((o, a, b))
+                ov_, av, bv = _rot(o, *cam), _rot(a, *cam), _rot(b, *cam)
+                if bv[0] * av[1] - bv[1] * av[0] <= 0:  # facing away from the camera
                     continue
-                polys.append((o, a, b, rect))
+                nx, ny, nz = (b[1] * a[2] - b[2] * a[1], b[2] * a[0] - b[0] * a[2], b[0] * a[1] - b[1] * a[0])
+                length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1
+                lit = max(0.0, (nx * light[0] + ny * light[1] + nz * light[2]) / length)
+                polys.append((o, a, b, rect, CARD_AMBIENT + (1 - CARD_AMBIENT) * lit))
+
     zbuf = [-1e9] * (W * H)
     img = [None] * (W * H)
-    for (o, a, b, (tx, ty, tw, th)) in polys:
-        p0x, p0y = ox + o[0] * scale, oy - o[1] * scale
-        ax, ay, bx, by = a[0] * scale, -a[1] * scale, b[0] * scale, -b[1] * scale
-        det = ax * by - ay * bx
-        if abs(det) < 1e-6:
-            continue
-        xs = (p0x, p0x + ax, p0x + bx, p0x + ax + bx)
-        ys = (p0y, p0y + ay, p0y + by, p0y + ay + by)
-        for py in range(max(0, int(min(ys))), min(H, int(max(ys)) + 1)):
-            for px in range(max(0, int(min(xs))), min(W, int(max(xs)) + 1)):
-                dx, dy = px + 0.5 - p0x, py + 0.5 - p0y
-                s, t = (dx * by - dy * bx) / det, (ax * dy - ay * dx) / det
-                if 0 <= s < 1 and 0 <= t < 1:
-                    z = o[2] + s * a[2] + t * b[2]
-                    i = py * W + px
-                    if z > zbuf[i]:
-                        color = tex[ty + int(t * th)][tx + int(s * tw)]
-                        if color[3] >= 128:
-                            zbuf[i], img[i] = z, color
-    rows = []
-    for y in range(out_h):
-        row = []
-        for x in range(out_w):
-            r = g = bl = n = 0
+    lo, hi = [W] * H, [-1] * H
+    for o, a, b, (tx, ty, tw, th), shade in polys:
+        x0, y0, z0 = view(o)
+        xa, ya, za = view((o[0] + a[0], o[1] + a[1], o[2] + a[2]))
+        xb, yb, zb = view((o[0] + b[0], o[1] + b[1], o[2] + b[2]))
+        az, bz = za - z0, zb - z0
+        for py, px0, px1, s, t, ds, dt in _spans(x0, y0, xa - x0, ya - y0, xb - x0, yb - y0, W, H):
+            row = py * W
+            if px0 < lo[py]:
+                lo[py] = px0
+            if px1 > hi[py]:
+                hi[py] = px1
+            for px in range(px0, px1):
+                z = z0 + s * az + t * bz
+                i = row + px
+                if z > zbuf[i]:
+                    si, ti = int(s * tw), int(t * th)
+                    c = tex[ty + (0 if ti < 0 else th - 1 if ti >= th else ti)][
+                        tx + (0 if si < 0 else tw - 1 if si >= tw else si)]
+                    if c[3] >= 128:
+                        zbuf[i] = z
+                        img[i] = (int(c[0] * shade), int(c[1] * shade), int(c[2] * shade))
+                s += ds
+                t += dt
+
+    mask = bytearray(W * H)  # floor shadow: every box dropped along the light onto the floor
+    for o, a, b in casters:
+        def drop(p):
+            h = p[1] + 16
+            return view((p[0] + CARD_SHADOW[0] * h, -16.0, p[2] + CARD_SHADOW[1] * h))
+        x0, y0, _ = drop(o)
+        xa, ya, _ = drop((o[0] + a[0], o[1] + a[1], o[2] + a[2]))
+        xb, yb, _ = drop((o[0] + b[0], o[1] + b[1], o[2] + b[2]))
+        for py, px0, px1, _s, _t, _ds, _dt in _spans(x0, y0, xa - x0, ya - y0, xb - x0, yb - y0, W, H):
+            mask[py * W + px0:py * W + px1] = b"\x01" * (px1 - px0)
+            if px0 < lo[py]:
+                lo[py] = px0
+            if px1 > hi[py]:
+                hi[py] = px1
+
+    rows = _card_background(size)
+    total = ss * ss
+    for y in range(cy1 - cy0):
+        first = min(lo[y * ss:(y + 1) * ss]) // ss
+        last = max(hi[y * ss:(y + 1) * ss]) // ss + 1
+        row = rows[cy0 + y]
+        for x in range(first, last):
+            n = m = r = g = bl = 0
             for dy in range(ss):
+                at = (y * ss + dy) * W + x * ss
                 for dx in range(ss):
-                    c = img[(y * ss + dy) * W + x * ss + dx]
+                    c = img[at + dx]
                     if c:
                         r, g, bl, n = r + c[0], g + c[1], bl + c[2], n + 1
-            row.append((r // n, g // n, bl // n, 255 * n // (ss * ss)) if n else (0, 0, 0, 0))
-        rows.append(row)
-    character = png_encode(out_w, out_h, rows)
-    # Shared seated scene for tier-result thumbnails: wooden crate and soft ground shadow.
-    try:
-        from PIL import Image, ImageDraw
-        import io as _image_io
-        scene = Image.new("RGBA", (out_w, out_h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(scene)
-        draw.ellipse((18, 263, 222, 312), fill=(35, 34, 36, 72))
-        draw.polygon([(106, 171), (159, 151), (224, 166), (169, 190)], fill=(166, 126, 82, 255), outline=(91, 62, 39, 255))
-        draw.polygon([(106, 171), (169, 190), (169, 284), (108, 257)], fill=(125, 83, 49, 255), outline=(76, 49, 31, 255))
-        draw.polygon([(169, 190), (224, 166), (224, 260), (169, 284)], fill=(105, 69, 42, 255), outline=(67, 45, 29, 255))
-        for y in (201, 232, 263):
-            draw.line([(108, y - 13), (169, y + 12), (224, y - 12)], fill=(75, 48, 31, 255), width=5)
-            draw.line([(109, y - 10), (169, y + 15)], fill=(183, 139, 88, 255), width=2)
-            draw.line([(171, y + 12), (222, y - 13)], fill=(139, 98, 59, 255), width=2)
-        for x, y in ((125, 187), (151, 220), (198, 185), (205, 245), (143, 255)):
-            draw.rectangle((x, y, x + 3, y + 4), fill=(82, 53, 34, 255))
-        scene.alpha_composite(Image.open(_image_io.BytesIO(character)).convert("RGBA"))
-        output = _image_io.BytesIO()
-        scene.save(output, format="PNG")
-        return output.getvalue()
-    except Exception:
-        return character
+                    if mask[at + dx]:
+                        m += 1
+            j = (cx0 + x) * 3
+            back = (row[j], row[j + 1], row[j + 2])
+            if m:
+                f = 1 - CARD_SHADOW_ALPHA * m / total
+                back = (back[0] * f, back[1] * f, back[2] * f)
+            if n:
+                cover = n / total
+                back = (r / n * cover + back[0] * (1 - cover), g / n * cover + back[1] * (1 - cover),
+                        bl / n * cover + back[2] * (1 - cover))
+            row[j], row[j + 1], row[j + 2] = int(back[0] + 0.5), int(back[1] + 0.5), int(back[2] + 0.5)
+    _card_logo(rows, size)
+    return png_encode_rgb(size, size, b"".join(b"\x00" + bytes(row) for row in rows))
 
 
 async def skin_texture(uuid: str):
@@ -12493,38 +12628,70 @@ async def skin_texture(uuid: str):
     return None, False
 
 
+_DEFAULT_SKINS: dict = {}  # "MHF_Steve" / "MHF_Alex" -> (skin png, slim), downloaded once
+_CARD_CACHE: dict = {}  # (crc32, bytes, slim) of a skin -> finished card, the oldest goes first
+
+
+def _skin_is_slim(skin: bytes) -> bool:
+    """Slim (Alex style) skins leave the 4th column of the front of the arm empty."""
+    tex = _skin_pixels(skin)
+    return all(tex[y][47][3] == 0 for y in range(20, 32))
+
+
+async def default_skin(alex: bool):
+    """(skin png, slim) of Steve or Alex, taken from Mojang's own MHF accounts; (None, False) if that fails."""
+    name = "MHF_Alex" if alex else "MHF_Steve"
+    if name not in _DEFAULT_SKINS:
+        skin = None
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{name}") as response:
+                    if response.status == 200:
+                        skin, _ = await skin_texture((await response.json())["id"])
+                if skin is None:
+                    async with session.get(f"https://mc-heads.net/skin/{name}") as response:
+                        if response.status == 200:
+                            skin = await response.read()
+            if skin:
+                _DEFAULT_SKINS[name] = (skin, _skin_is_slim(skin))
+        except Exception as error:
+            print(f"Default skin {name}: {error!r}")
+    return _DEFAULT_SKINS.get(name, (None, False))
+
+
+def render_card_cached(skin: bytes, slim: bool) -> bytes:
+    key = (zlib.crc32(skin), len(skin), slim)
+    if key not in _CARD_CACHE:
+        if len(_CARD_CACHE) >= 24:
+            _CARD_CACHE.pop(next(iter(_CARD_CACHE)))
+        _CARD_CACHE[key] = render_card(skin, slim)
+    return _CARD_CACHE[key]
+
+
 async def tier_thumb(ign: str, account: str, user_id: int):
-    """(thumbnail url, png bytes or None). Premium names are rendered in the Dab pose by the bot itself;
-    cracked or unknown names get Steve or Alex."""
-    base = "https://mc-heads.net/body"
-    default = f"{base}/MHF_{'Alex' if user_id % 2 else 'Steve'}/200"
-    cracked = "crack" in account.lower() or not re.fullmatch(r"\\w{1,16}", ign, re.ASCII)
-    if cracked:
-        skin_name = "Alex" if user_id % 2 else "Steve"
+    """(thumbnail url, png bytes or None). The bot draws the red skin card itself: premium names with their own
+    skin, cracked or unknown names with Steve or Alex (picked by the Discord id)."""
+    alex = bool(user_id % 2)
+    fallback = f"https://mc-heads.net/body/MHF_{'Alex' if alex else 'Steve'}/200"
+    skin, slim = None, False
+    if "crack" not in account.lower() and re.fullmatch(r"\w{1,16}", ign, re.ASCII):
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
-                async with session.get(f"https://mc-heads.net/skin/MHF_{skin_name}") as response:
+                async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
                     if response.status == 200:
-                        skin_png = await response.read()
-                        png = await asyncio.get_running_loop().run_in_executor(None, render_dab, skin_png, skin_name == "Alex")
-                        return "attachment://skin.png", png
+                        skin, slim = await skin_texture((await response.json())["id"])
         except Exception as error:
-            print(f"Default tier skin render: {error!r}")
-        return default, None
-    try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
-            async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
-                if response.status != 200:
-                    return await tier_thumb("", "cracked", user_id)
-                found = await response.json()
-        skin, slim = await skin_texture(found["id"])
-        if skin:
-            png = await asyncio.get_running_loop().run_in_executor(None, render_dab, skin, slim)
-            return "attachment://skin.png", png
-        return await tier_thumb("", "cracked", user_id)
-    except Exception as error:  # a broken render must never stop the result card
+            print(f"Skin lookup: {error!r}")
+    if skin is None:
+        skin, slim = await default_skin(alex)
+    if skin is None:
+        return fallback, None
+    try:  # a broken render must never stop the result card
+        png = await asyncio.get_running_loop().run_in_executor(None, render_card_cached, skin, slim)
+        return "attachment://skin.png", png
+    except Exception as error:
         print(f"Skin render: {error!r}")
-    return default, None
+    return fallback, None
 
 
 def skin_file(png: Optional[bytes]) -> dict:

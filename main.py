@@ -13537,14 +13537,15 @@ async def tierresultarrow(ctx: commands.Context, emoji: str):
     await tier_set_emoji(ctx, "result_arrow2", emoji, "Arrow")
 
 
-@admin_command("cardpose", "Choose the pose of the player on tier result cards")
-@app_commands.describe(pose="auto, " + ", ".join(CARD_POSES))
+@bot.command(name="cardpose")  # prefix only: the bot is at Discord's limit of 100 slash commands
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
 async def cardpose(ctx: commands.Context, pose: str = "auto"):
     pose = pose.lower().replace(" ", "").replace("-", "")
     if pose != "auto" and pose not in CARD_POSES:
-        return await ctx.send(st("Poses: auto, " + ", ".join(CARD_POSES)), ephemeral=True)
+        return await ctx.send(st("Poses: auto, " + ", ".join(CARD_POSES)))
     set_setting(ctx.guild.id, "tiers", {**(get_setting(ctx.guild.id, "tiers") or {}), "card_pose": pose})
-    await ctx.send(st(f"Result card pose is now **{pose}**."), ephemeral=True)
+    await ctx.send(st(f"Result card pose is now **{pose}**."))
 
 
 def may_tierreset(guild_id: int, user_id: int) -> bool:

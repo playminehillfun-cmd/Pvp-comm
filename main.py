@@ -11921,6 +11921,13 @@ async def tier_load_emojis():
     except (AttributeError, discord.HTTPException) as error:
         print(f"Waitlist emojis: {error!r}")
     for guild in bot.guilds:
+        if not get_setting(guild.id, "tier_reset_v2"):  # one time: every tester and stuck player starts clean
+            data = tier_data(guild.id, "queue")
+            for entry in data.values():
+                entry.update(testers={}, queue=[], lines={}, joined={}, announce={}, closed_at=int(time.time()))
+                entry.pop("opened_at", None)
+            tier_save(guild.id, "queue", data)
+            set_setting(guild.id, "tier_reset_v2", True)
         for mode, entry in tier_data(guild.id, "queue").items():
             if mode in tier_cfg(guild.id)["modes"] and entry.get("message"):
                 try:
@@ -12310,18 +12317,17 @@ async def tier_refresh(guild: discord.Guild, mode: str):
     async with TIER_CARD_LOCKS.setdefault((guild.id, mode), asyncio.Lock()):  # the newest state always wins
         embed, view = tier_queue_card(guild, mode)
         png = await tier_queue_image(guild, mode)
-        if png:  # the card is one picture, the buttons stay under it
-            embed = discord.Embed(color=NO_LINE)
-            embed.set_image(url="attachment://queue.png")
         saved = tier_data(guild.id, "queue")[mode].get("message")
         if saved:
             try:
-                return await channel.get_partial_message(saved).edit(
-                    embed=embed, view=view, attachments=[discord.File(io.BytesIO(png), "queue.png")] if png else [])
+                if png:  # the card is just the picture (no embed), the buttons stay under it
+                    return await channel.get_partial_message(saved).edit(
+                        content=None, embed=None, view=view, attachments=[discord.File(io.BytesIO(png), "queue.png")])
+                return await channel.get_partial_message(saved).edit(embed=embed, view=view, attachments=[])
             except discord.NotFound:
                 pass
-        message = await channel.send(embed=embed, view=view,
-                                     **({"file": discord.File(io.BytesIO(png), "queue.png")} if png else {}))
+        message = await (channel.send(view=view, file=discord.File(io.BytesIO(png), "queue.png")) if png
+                         else channel.send(embed=embed, view=view))
         data = tier_data(guild.id, "queue")
         data[mode]["message"] = message.id
         tier_save(guild.id, "queue", data)
@@ -13093,9 +13099,14 @@ async def tier_action(interaction: discord.Interaction, action: str, arg: str):
         return await say(interaction, "Only testers can use this.")
 
     if action == "start":
+        if not tier_data(guild.id, "users").get(str(member.id), {}).get("ign"):
+            return await say(interaction, "Press Verify Profile first. Testers must link their profile before testing.")
+
         async def chosen(i):
             mode, region = tier_mode(cfg, arg), i.data["values"][0]
             await i.response.defer(ephemeral=True)
+            if not tier_data(guild.id, "users").get(str(member.id), {}).get("ign"):
+                return await say(i, "Press Verify Profile first. Testers must link their profile before testing.")
             now = tier_data(guild.id, "queue").get(mode, {}).get("testers", {})
             if str(member.id) not in now and len(now) >= TIER_MAX_TESTERS:
                 return await say(i, f"{mode} already has {TIER_MAX_TESTERS} testers online (the maximum).")

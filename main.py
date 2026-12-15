@@ -7665,6 +7665,20 @@ def duel_kit(kit: str) -> str:
     return f"{tier_icon(kit) if known else tier_icon('Sword')} **{kit}**"
 
 
+TEAM_EMOJI = {"red": "<a:84480crownred:1582306053637545995>", "blue": "<a:48374crowndarkblue:1582306057584255096>"}
+TEAM_PLAIN = {"red": "\U0001F534", "blue": "\U0001F535"}
+
+
+def team_mark(team: str, guild: Optional[discord.Guild] = None) -> str:
+    """Red/blue team crown. Uses the saved config (/tier settings) if set, else the animated crowns; plain circle if not visible."""
+    saved = tier_cfg(guild.id).get(f"team_{team}") if guild else None
+    return tier_mark(saved or TEAM_EMOJI[team], TEAM_PLAIN[team])
+
+
+def team_button_emoji(team: str, guild: Optional[discord.Guild] = None) -> discord.PartialEmoji:
+    return discord.PartialEmoji.from_str(team_mark(team, guild))
+
+
 def arena_embed(guild: discord.Guild, data: dict) -> discord.Embed:
     size = int(data["mode"][0])
     joined = len(data["red"]) + len(data["blue"])
@@ -7672,8 +7686,9 @@ def arena_embed(guild: discord.Guild, data: dict) -> discord.Embed:
     embed = BareEmbed(color=DUEL_COLOR, description=(
         f"# {tier_icon('Sword')} {data['mode']} DUEL ARENA\n*Pick a side. Prove yourself.*\n\n"
         f"**Kit** {blue_arrow()} {duel_kit(data.get('kit', 'Any'))}\n**Lobby** {blue_arrow()} `{bar}` **{joined}/{size * 2}**\n\u200b"))
-    for team, label in (("red", "\U0001F534 RED TEAM"), ("blue", "\U0001F535 BLUE TEAM")):
-        embed.add_field(name=label, value=duel_slots(data[team], size), inline=True)
+    for team in ("red", "blue"):  # emoji goes in the value: custom emojis do not always show in field names
+        embed.add_field(name="\u200b", value=f"{team_mark(team, guild)} **{team.upper()} TEAM**\n" + duel_slots(data[team], size),
+                        inline=True)
     embed.add_field(name="\u200b", value=f"-# Join a team {blue_arrow()} private match channel {blue_arrow()} both teams confirm the winner",
                     inline=False)
     if guild.icon:
@@ -7682,10 +7697,12 @@ def arena_embed(guild: discord.Guild, data: dict) -> discord.Embed:
     return embed
 
 
-def arena_view() -> discord.ui.View:
+def arena_view(guild: Optional[discord.Guild] = None) -> discord.ui.View:
     return panel_view(
-        discord.ui.Button(label="Join Red", custom_id="x:arena:red", style=discord.ButtonStyle.danger),
-        discord.ui.Button(label="Join Blue", custom_id="x:arena:blue", style=discord.ButtonStyle.primary),
+        discord.ui.Button(label="Join Red", custom_id="x:arena:red", style=discord.ButtonStyle.danger,
+                          emoji=team_button_emoji("red", guild)),
+        discord.ui.Button(label="Join Blue", custom_id="x:arena:blue", style=discord.ButtonStyle.primary,
+                          emoji=team_button_emoji("blue", guild)),
         discord.ui.Button(label="Leave", custom_id="x:arena:leave", style=discord.ButtonStyle.secondary))
 
 
@@ -7722,7 +7739,7 @@ async def arena_buttons(interaction, action, data):
                  "referee": data.get("referee"), "results": data.get("results"), "category": data.get("category")}
         data.update(red=[], blue=[], played=data.get("played", 0) + 1)  # the panel is free for the next match
     update_panel(interaction.message.id, data)  # saved before any await, so two clicks cannot overwrite each other
-    await interaction.response.edit_message(embed=arena_embed(guild, data), view=arena_view())
+    await interaction.response.edit_message(embed=arena_embed(guild, data), view=arena_view(guild))
     if match:
         try:
             channel = await duel_ticket(guild, match, interaction.message)
@@ -7735,7 +7752,7 @@ async def arena_buttons(interaction, action, data):
                 data.update(red=[u for u in match["red"] if u != user.id],
                             blue=[u for u in match["blue"] if u != user.id], played=max(0, data.get("played", 1) - 1))
                 update_panel(interaction.message.id, data)
-                await interaction.message.edit(embed=arena_embed(guild, data), view=arena_view())
+                await interaction.message.edit(embed=arena_embed(guild, data), view=arena_view(guild))
             await say(interaction, "I could not create the match channel. I need Manage Channels.")
 
 
@@ -7755,7 +7772,7 @@ async def duel_ticket(guild: discord.Guild, data: dict, panel: discord.Message):
     tickets[str(channel.id)] = ticket
     set_setting(guild.id, "duel_tickets", tickets)
     pings = " ".join(f"<@{u}>" for u in data["red"] + data["blue"]) + (f" {referee.mention}" if referee else "")
-    await channel.send(pings, embed=duel_ticket_embed(ticket), view=duel_ticket_view(),
+    await channel.send(pings, embed=duel_ticket_embed(ticket, guild), view=duel_ticket_view(guild),
                        allowed_mentions=discord.AllowedMentions(users=True, roles=True))
     return channel
 
@@ -7763,21 +7780,24 @@ async def duel_ticket(guild: discord.Guild, data: dict, panel: discord.Message):
 DUEL_VOTES = {"red": "Red Team won", "blue": "Blue Team won", "cancel": "Cancel the duel"}
 
 
-def duel_ticket_embed(ticket: dict) -> discord.Embed:
+def duel_ticket_embed(ticket: dict, guild: Optional[discord.Guild] = None) -> discord.Embed:
     data, votes = ticket["data"], ticket.get("votes", {})
     embed = BareEmbed(color=DUEL_COLOR, description=(
         f"# {tier_icon('Sword')} {data['mode']} MATCH\n**Kit** {blue_arrow()} {duel_kit(data['kit'])}\n"
         "When the fight ends, **both teams** press the same button.\n\u200b"))
-    for team, label in (("red", "\U0001F534 RED TEAM"), ("blue", "\U0001F535 BLUE TEAM")):
-        embed.add_field(name=label, value=duel_slots(data[team], len(data[team])), inline=True)
+    for team in ("red", "blue"):
+        embed.add_field(name="\u200b", value=f"{team_mark(team, guild)} **{team.upper()} TEAM**\n"
+                        + duel_slots(data[team], len(data[team])), inline=True)
     embed.add_field(name="\u200b", inline=False, value="\n".join(
         f"**{t.title()} vote:** `{DUEL_VOTES.get(votes.get(t), 'Waiting')}`" for t in ("red", "blue")))
     return embed
 
 
-def duel_ticket_view() -> discord.ui.View:
-    return panel_view(discord.ui.Button(label="Red Won", custom_id="duelt:red", style=discord.ButtonStyle.danger),
-                      discord.ui.Button(label="Blue Won", custom_id="duelt:blue", style=discord.ButtonStyle.primary),
+def duel_ticket_view(guild: Optional[discord.Guild] = None) -> discord.ui.View:
+    return panel_view(discord.ui.Button(label="Red Won", custom_id="duelt:red", style=discord.ButtonStyle.danger,
+                                        emoji=team_button_emoji("red", guild)),
+                      discord.ui.Button(label="Blue Won", custom_id="duelt:blue", style=discord.ButtonStyle.primary,
+                                        emoji=team_button_emoji("blue", guild)),
                       discord.ui.Button(label="Cancel Duel", custom_id="duelt:cancel", style=discord.ButtonStyle.secondary))
 
 
@@ -7788,7 +7808,7 @@ async def duel_finish(guild: discord.Guild, ticket: dict, winner: str, confirmed
         return
     lose = "blue" if winner == "red" else "red"
     embed = BareEmbed(color=0xFFC53D, description=(
-        f"# \U0001F3C6 {winner.upper()} TEAM WINS\n**{data['mode']} Duel** \u2022 {duel_kit(data['kit'])}\n\u200b"))
+        f"# {team_mark(winner, guild)} {winner.upper()} TEAM WINS\n**{data['mode']} Duel** \u2022 {duel_kit(data['kit'])}\n\u200b"))
     embed.add_field(name="\U0001F451 VICTORS", value="\n".join(f"> <@{u}>" for u in data[winner]), inline=True)
     embed.add_field(name="\u2694\uFE0F DEFEATED", value="\n".join(f"> <@{u}>" for u in data[lose]), inline=True)
     embed.add_field(name="\u200b", value=f"-# Confirmed by {confirmed}", inline=False)
@@ -7829,7 +7849,7 @@ async def duel_ticket_router(interaction: discord.Interaction):
         agreed, confirmed = True, user.mention
     if not agreed:
         set_setting(guild.id, "duel_tickets", tickets)
-        await interaction.response.edit_message(embed=duel_ticket_embed(ticket), view=duel_ticket_view())
+        await interaction.response.edit_message(embed=duel_ticket_embed(ticket, guild), view=duel_ticket_view(guild))
         if len(votes) == 2:
             referee = guild.get_role(referee_id or 0)
             await interaction.followup.send(
@@ -7838,7 +7858,7 @@ async def duel_ticket_router(interaction: discord.Interaction):
         return
     tickets.pop(key)
     set_setting(guild.id, "duel_tickets", tickets)
-    await interaction.response.edit_message(embed=duel_ticket_embed(ticket), view=None)
+    await interaction.response.edit_message(embed=duel_ticket_embed(ticket, guild), view=None)
     await interaction.followup.send("Duel cancelled." if choice == "cancel" else f"{DUEL_VOTES[choice]}. Closing in 10 seconds.")
     if choice != "cancel":
         await duel_finish(guild, ticket, choice, confirmed)
@@ -7847,7 +7867,7 @@ async def duel_ticket_router(interaction: discord.Interaction):
 
 
 async def arena_post(channel: discord.TextChannel, data: dict):
-    await post_panel(channel, "arena", data, arena_embed(channel.guild, data), arena_view())
+    await post_panel(channel, "arena", data, arena_embed(channel.guild, data), arena_view(channel.guild))
 
 
 async def arena_remove(channel: discord.TextChannel, mode: str) -> int:
@@ -12217,8 +12237,8 @@ def tier_emoji(key: str) -> str:
 
 POSE_BASE = "https://starlightskins.lunareclipse.studio/render"
 # a different pose every time (closest matches to Hero/Relaxed/Point/Stride/Sneak/Cheer/Cool etc.)
-POSES = ("ultimate", "relaxing", "pointing", "walking", "marching", "crouching", "cheering", "crossed",
-         "criss_cross", "lunging", "archer", "kicking", "high_ground", "mojavatar", "default", "cowering")
+POSES = ("ultimate", "default", "relaxing", "crossed", "walking", "marching", "pointing", "cheering",
+         "lunging", "crouching", "criss_cross", "archer", "kicking", "isometric")
 
 
 
@@ -12233,15 +12253,6 @@ def tier_mark(saved: Optional[str], plain: str) -> str:
 
 def blue_arrow() -> str:
     return tier_mark(TIER_ARROW, "\u279C")
-
-
-async def pose_ok(session: aiohttp.ClientSession, url: str) -> bool:
-    """True only if the render service really returns a picture for this pose (a bad pose gives 404)."""
-    try:
-        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
-            return response.status == 200 and response.headers.get("Content-Type", "").startswith("image")
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        return False
 
 
 async def tier_body(ign: str, account: str, user_id: int) -> str:
@@ -12260,13 +12271,12 @@ async def tier_body(ign: str, account: str, user_id: int) -> str:
                     return default
                 elif "prem" not in account.lower():
                     return default
-            for pose in random.sample(POSES, 3):  # first pose that really renders wins
-                url = f"{POSE_BASE}/{pose}/{name}/full"
-                if await pose_ok(session, url):
-                    return url
     except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as error:
-        print(f"Skin lookup: {error!r}")
-    return f"{base}/{name}/200"  # always-working fallback so the thumbnail is never empty
+        print(f"Mojang lookup: {error!r}")
+        if "prem" not in account.lower():
+            return default
+    # no pre-check of the render: the render site can be slow, and a slow check made every result fall back
+    return f"{POSE_BASE}/{random.choice(POSES)}/{name}/full"
 
 
 def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, old: str, tier: str,

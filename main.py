@@ -13658,38 +13658,84 @@ async def start_tier_web():
 TIER_WEB_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>[1.21+] Minecraft PvP Community</title>
-<link href="https://fonts.googleapis.com/css2?family=Jersey+10&family=Figtree:wght@400;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Jersey+10&family=Nunito:wght@600;800&display=swap" rel="stylesheet">
 <style>
-:root{color-scheme:dark;--bg:#0b0e14;--panel:#141923;--line:#252d3d;--text:#eef1f7;--dim:#8b95aa;--accent:#5b8cff;--gold:#ffc53d}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 Figtree,system-ui,sans-serif}a{color:inherit;text-decoration:none}
-header{position:sticky;top:0;z-index:2;background:#0b0e14f2;border-bottom:1px solid var(--line);display:flex;flex-wrap:wrap;gap:10px 24px;align-items:center;padding:12px max(16px,calc(50% - 560px))}
-.px{font-weight:800}header .px{font-size:1.15rem;display:flex;gap:8px;align-items:center}header img{width:32px;height:32px;border-radius:8px}
-nav{display:flex;gap:6px;font-weight:600}nav a{padding:6px 12px;border-radius:8px;color:var(--dim)}nav a.on{background:var(--panel);color:var(--text)}
-input,select{font:inherit;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px 12px}header input{margin-left:auto}
-main{max-width:1152px;margin:auto;padding:16px}h1{font-size:clamp(2.2rem,7vw,3.6rem);line-height:1.05;margin:36px 0 12px}h2{margin:32px 0 12px}.dim{color:var(--dim)}.gold{color:var(--gold)}
-.btn{display:inline-block;font:600 1rem Figtree,system-ui;background:var(--panel);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:8px 16px;margin:0 8px 8px 0;cursor:pointer}.btn.go{background:var(--accent);border-color:var(--accent)}.btn.on{border-color:var(--accent);background:#1c2740}
-img{image-rendering:pixelated}.modes{display:flex;gap:6px;overflow-x:auto;margin-bottom:16px}.modes .btn{margin:0;display:flex;gap:8px;align-items:center;white-space:nowrap}.modes img,.mode img{width:24px;height:24px}
-.row{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;width:100%;text-align:left;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:10px 14px;margin-bottom:8px;color:var(--text);font:inherit;cursor:pointer}.row:hover{border-color:var(--accent)}
-.row:nth-of-type(1){border-left:4px solid var(--gold)}.who{display:flex;flex-direction:column;min-width:150px}.tags{display:flex;flex-wrap:wrap;gap:6px;flex:1}.tag{display:inline-flex;flex-direction:column;align-items:center;gap:2px}.tag img{width:26px;height:26px}
-.badge{font-size:.75rem;font-weight:800;border-radius:6px;padding:0 6px}
-.HT1{background:#c99a14}.LT1{background:#9c7a1c}.HT2{background:#7f8da3}.LT2{background:#626d80}.HT3{background:#b4692c}.LT3{background:#8d5326}.HT4{background:#3d5a8a}.LT4{background:#32486d}.HT5{background:#454c5c}.LT5{background:#363c49}
-.cols{display:grid;grid-template-columns:repeat(5,minmax(150px,1fr));gap:8px;overflow-x:auto}.col{background:var(--panel);border:1px solid var(--line);border-radius:12px;overflow:hidden}.col h3{margin:0;padding:10px;text-align:center;border-bottom:1px solid var(--line)}
-.col button{display:flex;gap:8px;align-items:center;width:100%;background:none;border:0;border-bottom:1px solid var(--line);color:var(--text);font:inherit;padding:8px;cursor:pointer;text-align:left}.col button span:nth-of-type(1){flex:1;overflow:hidden;text-overflow:ellipsis}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:8px}.box{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}.box b{display:block;font-size:1.6rem}.mode{flex-direction:row;gap:10px}
-dialog{background:var(--panel);color:var(--text);border:1px solid var(--accent);border-radius:16px;width:min(420px,94vw)}dialog::backdrop{background:#000b}dialog input,dialog select{width:100%;margin:4px 0}code{display:block;background:#000;padding:8px;margin:8px 0;overflow-wrap:anywhere}
-footer{border-top:1px solid var(--line);margin-top:48px;padding:24px 16px;text-align:center;color:var(--dim)}
+:root{color-scheme:dark;--bg:#1a1330;--panel:#2b2052d9;--line:#4f3f90;--text:#fff5fb;--dim:#c0b5e6;--pink:#ff8fc7;--mint:#7ff0c8;--gold:#ffe27a;--lav:#b9a4ff;--accent:#ff8fc7;--ink:#2a1f3d}
+*{box-sizing:border-box}
+body{margin:0;color:var(--text);font:600 15px/1.55 Nunito,system-ui,sans-serif;background:radial-gradient(900px 500px at 85% -5%,#4a2a7d66,transparent),radial-gradient(800px 500px at 0% 30%,#ff8fc722,transparent),linear-gradient(#1a1330,#241a45 60%,#2d1f55);background-attachment:fixed;min-height:100vh}
+a{color:inherit;text-decoration:none}
+#sky{position:fixed;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none}
+:focus-visible{outline:3px solid var(--mint);outline-offset:2px}
+.px,h1,h2,h3{font-family:'Jersey 10',Nunito,system-ui,sans-serif;font-weight:400;letter-spacing:.5px}
+header{position:sticky;top:0;z-index:5;background:#1a1330e6;backdrop-filter:blur(8px);border-bottom:3px dashed var(--line);display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;padding:10px max(16px,calc(50% - 560px))}
+header .px{font-size:1.5rem;display:flex;gap:8px;align-items:center}header img{width:34px;height:34px;border-radius:10px;border:2px solid var(--pink)}
+nav{display:flex;gap:6px;font-weight:800}nav a{padding:6px 14px;border-radius:999px;color:var(--dim);transition:.15s}nav a:hover{color:var(--text);background:#ffffff14}nav a.on{background:var(--pink);color:var(--ink)}
+input,select{font:inherit;background:#1a1330;color:var(--text);border:2px solid var(--line);border-radius:999px;padding:8px 16px}input:focus,select:focus{border-color:var(--pink);outline:0}header input{margin-left:auto}
+main{max-width:1152px;margin:auto;padding:16px}
+h1{font-size:clamp(3rem,9vw,5.2rem);line-height:.95;margin:28px 0 14px;text-shadow:0 4px 0 #0005}
+h1 .g{background:linear-gradient(90deg,var(--pink),var(--gold),var(--mint));-webkit-background-clip:text;background-clip:text;color:transparent;text-shadow:none}
+h2{font-size:2rem;margin:40px 0 14px}.dim{color:var(--dim)}.gold{color:var(--gold)}
+.btn{display:inline-block;font:800 1rem Nunito,system-ui;background:#3a2c6b;color:var(--text);border:0;border-radius:999px;padding:10px 20px;margin:0 8px 10px 0;cursor:pointer;box-shadow:0 4px 0 #150d2b;transition:transform .1s,box-shadow .1s}
+.btn:hover{transform:translateY(-2px);box-shadow:0 6px 0 #150d2b}.btn:active{transform:translateY(3px);box-shadow:0 1px 0 #150d2b}
+.btn.go{background:var(--pink);color:var(--ink)}.btn.on{background:var(--mint);color:var(--ink)}
+img{image-rendering:pixelated}.modes{display:flex;gap:8px;overflow-x:auto;padding:2px 2px 10px;margin-bottom:10px}.modes .btn{margin:0 0 4px;display:flex;gap:8px;align-items:center;white-space:nowrap}.modes img,.mode img{width:24px;height:24px}
+.hero{display:grid;grid-template-columns:1.3fr 1fr;gap:20px;align-items:center}
+.cat{position:relative;width:min(300px,80%);margin:40px auto 10px;cursor:pointer;text-align:center;-webkit-tap-highlight-color:transparent}
+.cat svg{width:100%;display:block;filter:drop-shadow(0 8px 0 #0004);animation:float 3s ease-in-out infinite}
+.cat .eye{transform-box:fill-box;transform-origin:center;animation:blink 4.5s infinite}
+.cat:active svg{animation:none;transform:scale(.94)}
+.say{position:absolute;left:50%;top:-34px;transform:translateX(-50%);background:#fff5fb;color:var(--ink);border-radius:16px;padding:6px 14px;font-weight:800;white-space:nowrap;box-shadow:0 4px 0 #0004}
+.say:after{content:"";position:absolute;left:50%;bottom:-8px;margin-left:-8px;border:8px solid transparent;border-bottom:0;border-top-color:#fff5fb}
+@keyframes float{50%{transform:translateY(-10px) rotate(-2deg)}}@keyframes blink{0%,94%,100%{transform:scaleY(1)}97%{transform:scaleY(.1)}}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.box{background:var(--panel);border:2px solid var(--line);border-radius:20px;padding:14px 16px;box-shadow:0 5px 0 #150d2b88}.box b{display:block;font-size:2rem}
+.box.s0{border-color:var(--pink)}.box.s1{border-color:var(--mint)}.box.s2{border-color:var(--gold)}
+.mode{flex-direction:row;gap:10px;display:flex;align-items:center;transition:transform .15s}.mode:hover{transform:rotate(-2deg) scale(1.04);border-color:var(--lav)}
+.podium{display:flex;justify-content:center;align-items:flex-end;gap:10px;margin:10px 0 6px}
+.pod{display:flex;flex-direction:column;align-items:center;background:none;border:0;color:var(--text);font:inherit;cursor:pointer;flex:1;max-width:210px}
+.pod .crown{font-size:1.8rem;animation:float 2.6s ease-in-out infinite}.pod img{margin:2px 0}
+.pod .stand{width:100%;border-radius:18px 18px 0 0;display:flex;flex-direction:column;align-items:center;justify-content:flex-start;padding-top:8px;border:2px solid var(--line);border-bottom:0}
+.pod.p1 .stand{height:120px;background:linear-gradient(#ffe27a55,#2b2052)}.pod.p2 .stand{height:90px;background:linear-gradient(#cfd8ff44,#2b2052)}.pod.p3 .stand{height:70px;background:linear-gradient(#ffb07a44,#2b2052)}
+.pod:hover .crown{animation-duration:.8s}
+.row{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;width:100%;text-align:left;background:var(--panel);border:2px solid var(--line);border-radius:20px;padding:10px 16px;margin-bottom:10px;color:var(--text);font:inherit;cursor:pointer;box-shadow:0 4px 0 #150d2b88;transition:transform .12s,border-color .12s}
+.row:hover{border-color:var(--pink);transform:translateY(-2px) rotate(-.3deg)}
+.row.r1{border-color:var(--gold)}.row.r2{border-color:#cfd8ff}.row.r3{border-color:#ffb07a}
+.num{min-width:34px;font-size:1.5rem}.who{display:flex;flex-direction:column;min-width:150px}.who b{font-size:1.05rem}.tags{display:flex;flex-wrap:wrap;gap:8px;flex:1}.tag{display:inline-flex;flex-direction:column;align-items:center;gap:2px}.tag img{width:26px;height:26px}
+.row .gold{font-size:1.5rem}
+.badge{font-size:.75rem;font-weight:800;border-radius:999px;padding:0 8px;color:#fff}
+.HT1{background:#d9a417}.LT1{background:#b58a22}.HT2{background:#8a9ab3}.LT2{background:#6e7a8f}.HT3{background:#c4742f}.LT3{background:#9d5b2a}.HT4{background:#4a6ca3}.LT4{background:#3d5886}.HT5{background:#5b6275}.LT5{background:#474d5d}
+.cols{display:grid;grid-template-columns:repeat(5,minmax(160px,1fr));gap:10px;overflow-x:auto;padding-bottom:6px}.col{background:var(--panel);border:2px solid var(--line);border-radius:20px;overflow:hidden}.col h3{margin:0;padding:10px;text-align:center;font-size:1.6rem;background:#ffffff0d;border-bottom:2px dashed var(--line)}
+.col button{display:flex;gap:8px;align-items:center;width:100%;background:none;border:0;border-bottom:1px solid #ffffff12;color:var(--text);font:inherit;padding:8px 10px;cursor:pointer;text-align:left}.col button:hover{background:#ff8fc722}.col button span:nth-of-type(1){flex:1;overflow:hidden;text-overflow:ellipsis}
+dialog{background:linear-gradient(#34265f,#241a45);color:var(--text);border:3px solid var(--pink);border-radius:28px;width:min(420px,94vw);text-align:center;box-shadow:0 10px 0 #0006;animation:pop .25s}dialog::backdrop{background:#0a0618cc}
+@keyframes pop{from{transform:scale(.8);opacity:0}}
+dialog input,dialog select{width:100%;margin:4px 0}dialog>img{animation:float 2.5s ease-in-out infinite}code{display:block;background:#12091f;border-radius:14px;padding:10px;margin:10px 0;overflow-wrap:anywhere;color:var(--mint)}
+footer{border-top:3px dashed var(--line);margin-top:56px;padding:28px 16px 90px;text-align:center;color:var(--dim)}
+#mus{position:fixed;right:16px;bottom:16px;z-index:9;display:flex;align-items:center;gap:8px;background:#1a1330f2;border:2px solid var(--pink);border-radius:999px;padding:6px 8px 6px 6px;box-shadow:0 5px 0 #0007}
+#mus button{width:44px;height:44px;border-radius:50%;border:0;background:var(--pink);color:var(--ink);font-size:1.4rem;cursor:pointer}
+#mus.playing button{animation:bump .6s ease-in-out infinite alternate}@keyframes bump{to{transform:scale(1.12) rotate(8deg)}}
+#mus input{width:80px;padding:0;accent-color:var(--pink);display:none}#mus.playing input{display:block}
+.spark,.fly{position:fixed;pointer-events:none;z-index:20;user-select:none}
+.spark{animation:fade .7s forwards}@keyframes fade{to{opacity:0;transform:translateY(14px) scale(.2) rotate(90deg)}}
+.fly{animation:fly 1.1s ease-out forwards}@keyframes fly{to{transform:translate(var(--dx),var(--dy)) rotate(var(--r));opacity:0}}
+#toast{position:fixed;left:50%;bottom:90px;transform:translate(-50%,20px);background:var(--mint);color:var(--ink);font-weight:800;padding:8px 18px;border-radius:999px;opacity:0;transition:.25s;z-index:30;pointer-events:none}#toast.show{opacity:1;transform:translate(-50%,0)}
+@media(max-width:760px){.hero{grid-template-columns:1fr}.cat{margin-top:50px}header input{margin-left:0;width:100%}.pod .stand{padding-top:4px}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
+<canvas id="sky"></canvas>
 <header><a class="px" href="#home"><img id="icon" alt="" hidden>[1.21+] Minecraft PvP Community</a>
 <nav><a href="#home">Home</a><a href="#leaderboard">Rankings</a><a href="#matches">Matches</a><a href="https://discord.gg/etWY7H37j" target="_blank" rel="noopener">Discord</a></nav>
 <input id="find" placeholder="Search players ( / )" aria-label="Search players"></header>
 <main id="page"><p>Loading…</p></main>
-<footer>[1.21+] Minecraft PvP Community, <a href="https://discord.gg/etWY7H37j">.gg/pvpcomm</a><br>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</footer>
+<footer>[1.21+] Minecraft PvP Community, <a href="https://discord.gg/etWY7H37j">.gg/pvpcomm</a><br>Good luck on your next test, you can do it! 🌸<br><small>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</small></footer>
+<div id="mus"><button id="musbtn" aria-label="Turn music on" title="Music on / off">🎵</button><input id="vol" type="range" min="0" max="100" value="60" aria-label="Music volume"></div>
+<div id="toast" role="status"></div>
 <dialog id="card"></dialog>
 <script>
 let D,mode='',region='',tier='';
 const INVITE='https://discord.gg/etWY7H37j',ORDER=['HT1','LT1','HT2','LT2','HT3','LT3','HT4','LT4','HT5','LT5'],PTS=[60,45,30,20,10,6,4,3,2,1];
-const RANKS=[[450,'Combat Grandmaster','#ff6fa5'],[200,'Combat Master','#ffca4f'],[100,'Combat Ace','#b88cff'],[50,'Combat Specialist','#5fa8ff'],[10,'Combat Cadet','#43d98a'],[0,'Novice','#95ada2']];
+const RANKS=[[450,'Combat Grandmaster','#ff6fa5'],[200,'Combat Master','#ffca4f'],[100,'Combat Ace','#b88cff'],[50,'Combat Specialist','#5fa8ff'],[10,'Combat Cadet','#43d98a'],[0,'Novice','#c4d6cb']];
 const $=id=>document.getElementById(id);
+const CALM=matchMedia('(prefers-reduced-motion:reduce)').matches;
 function h(tag,props,...kids){const n=document.createElement(tag);Object.assign(n,props||{});n.append(...kids.flat().filter(k=>k!==null&&k!==''));return n}
 const slug=m=>m.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 const icon=m=>h('img',{src:'/icon/'+slug(m)+'?v=2',alt:m,title:m});
@@ -13697,10 +13743,14 @@ const skin=(k,p,s)=>h('img',{src:`https://mc-heads.net/${k}/${encodeURIComponent
 const badge=t=>h('span',{className:'badge '+t},t);
 const rank=p=>{const r=RANKS.find(x=>p.points>=x[0]),e=h('small',{},'◆ '+r[1]);e.style.color=r[2];return e};
 const tags=p=>h('span',{className:'tags'},Object.entries(p.tiers).sort((a,b)=>ORDER.indexOf(a[1])-ORDER.indexOf(b[1])).map(([m,t])=>h('span',{className:'tag'},icon(m),badge(t))));
-const row=(p,n)=>h('button',{className:'row',onclick:()=>profile(p)},h('span',{className:'px dim'},'#'+n),skin('avatar',p,34),h('span',{className:'who'},h('b',{},p.name),rank(p)),tags(p),h('b',{className:'px gold'},p.points+' pts'));
-function open_(...kids){const d=$('card');d.replaceChildren(...kids,h('button',{className:'btn',onclick:()=>d.close()},'Close'));d.showModal()}
+const MEDAL=['🥇','🥈','🥉'];
+const row=(p,n)=>h('button',{className:'row'+(n<=3?' r'+n:''),onclick:()=>profile(p)},h('span',{className:'px dim num'},n<=3?MEDAL[n-1]:'#'+n),skin('avatar',p,34),h('span',{className:'who'},h('b',{},p.name),rank(p)),tags(p),h('b',{className:'px gold'},p.points+' pts'));
+function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),1600)}
+function burst(x,y,chars,n){if(CALM)return;for(let i=0;i<n;i++){const s=h('span',{className:'fly'},chars[i%chars.length]),a=Math.random()*6.28,d=50+Math.random()*90;
+  s.style.cssText=`left:${x}px;top:${y}px;font-size:${14+Math.random()*14}px;--dx:${Math.cos(a)*d}px;--dy:${Math.sin(a)*d-40}px;--r:${Math.random()*360-180}deg`;document.body.append(s);setTimeout(()=>s.remove(),1200)}}
+function open_(...kids){const d=$('card');d.replaceChildren(...kids,h('button',{className:'btn',onclick:()=>d.close()},'Close'));d.showModal();const r=d.getBoundingClientRect();burst(r.left+r.width/2,r.top+60,['✨','💖','⭐','🌸','💎'],14)}
 function profile(p){open_(skin('body',p,100),h('h2',{},p.name),rank(p),h('p',{},`${p.region} · ${p.points} points · #${D.players.indexOf(p)+1} overall`),h('p',{},tags(p)))}
-function copy(text,b){navigator.clipboard?.writeText(text).then(()=>b.textContent='Copied',()=>{})}
+function copy(text,b){navigator.clipboard?.writeText(text).then(()=>{b.textContent='Copied ✨';toast('Copied! 💖')},()=>{})}
 function link(){
   const ign=h('input',{placeholder:'Minecraft username',maxLength:16}),reg=h('select',{},D.regions.map(r=>h('option',{},r))),acc=h('select',{},h('option',{},'premium'),h('option',{},'cracked')),out=h('code');
   const upd=()=>out.textContent=`/linkmc ign:${ign.value.trim()||'YourName'} region:${reg.value} account:${acc.value}`;
@@ -13710,19 +13760,34 @@ function link(){
 const ago=t=>{const s=Date.now()/1000-t;return s<3600?Math.max(1,s/60|0)+'m ago':s<86400?(s/3600|0)+'h ago':(s/86400|0)+'d ago'};
 const test=r=>h('div',{className:'row'},icon(r.mode),h('b',{className:'who'},r.name),h('span',{className:'tags'},badge(r.tier),r.mode),h('span',{className:'dim'},[r.old&&'was '+r.old,r.region,r.tester&&'tester '+r.tester,ago(r.time)].filter(Boolean).join(' · ')));
 const modeBtns=go=>h('div',{className:'modes'},['',...D.modes].map(m=>h('button',{className:'btn'+(m===mode?' on':''),onclick:()=>{mode=m;go()}},m?icon(m):'',m||'All modes')));
-const box=(a,b)=>h('div',{className:'box'},a,h('b',{className:'px'},b));
+const box=(a,b,i)=>h('div',{className:'box s'+(i%3)},a,h('b',{className:'px'},b));
+const SAYS=['Hi hi! 🐾','Pet me again!','You can do it!','Tier up soon? ✨','Purrfect aim!','Good luck, fighter!','Mew! 💖'];
+function mascot(){
+  const M=['.##......##.','.#p#....#p#.','.##########.','############','##k######k##','############','#pp##nn##pp#','.####mm####.','..########..','..##....##..'],C={'#':'#fff3e6',p:'#ffb3d9',k:'#2a1f3d',n:'#ff6fa5',m:'#ff8fc7'};
+  let s='';M.forEach((r,y)=>[...r].forEach((c,x)=>{if(c!=='.')s+=`<rect x="${x}" y="${y}" width="1.02" height="1.02" fill="${C[c]}"${c==='k'?' class="eye"':''}/>`}));
+  const say=h('div',{className:'say'},SAYS[0]),w=h('div',{className:'cat',title:'Pet me!',role:'button',tabIndex:0});let i=0;
+  w.insertAdjacentHTML('beforeend',`<svg viewBox="0 0 12 10" shape-rendering="crispEdges" aria-hidden="true">${s}</svg>`);w.prepend(say);
+  const pet=e=>{const r=w.getBoundingClientRect();say.textContent=SAYS[++i%SAYS.length];burst(r.left+r.width/2,r.top+r.height/2,['💖','💗','✨','🐾','⭐'],10);Music.blip()};
+  w.onclick=pet;w.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();pet()}};return w;
+}
+function podium(){
+  const top=D.players.slice(0,3);if(!top.length)return '';
+  return h('div',{className:'podium'},[1,0,2].filter(i=>top[i]).map(i=>{const p=top[i];
+    return h('button',{className:'pod p'+(i+1),onclick:()=>profile(p)},h('span',{className:'crown'},i?MEDAL[i]:'👑'),skin('body',p,i?70:90),h('b',{},p.name),h('span',{className:'px gold'},p.points+' pts'),h('span',{className:'stand px'},h('span',{style:'font-size:2rem'},'#'+(i+1))))}));
+}
 function home(){
   const given=D.players.reduce((n,p)=>n+Object.keys(p.tiers).length,0);
-  return [h('h1',{},'Prove your PvP.',h('br'),h('span',{className:'gold'},'Claim your tier.')),
-  h('p',{className:'dim'},'Test against our testers, get placed from LT5 to HT1 and climb the community leaderboard.'),
-  h('a',{className:'btn go',href:INVITE,target:'_blank',rel:'noopener'},'Join the Discord'),h('button',{className:'btn',onclick:e=>copy('.gg/pvpcomm',e.target)},'Copy .gg/pvpcomm'),h('button',{className:'btn',onclick:link},'Link Minecraft'),
-  h('div',{className:'grid'},box('Ranked players',D.players.length),box('Tiers given',given),box('Gamemodes',D.modes.length)),
-  h('h2',{},'Top 10 players'),D.players.length?D.players.slice(0,10).map((p,i)=>row(p,i+1)):h('p',{},'No results yet.'),
-  h('h2',{},'Gamemodes'),h('div',{className:'grid'},D.modes.map(m=>h('a',{className:'box mode tag px',href:'#leaderboard',onclick:()=>{mode=m}},icon(m),m))),
-  h('h2',{},'Latest tier tests'),D.recent.length?D.recent.slice(0,8).map(test):h('p',{},'No tests yet.'),
-  h('h2',{},'How testing works'),h('div',{className:'grid'},[['Verify','Press Verify Profile in the testing channel, or use /linkmc.'],['Queue','Pick your gamemode and join its queue.'],['Fight','A tester from your region opens your test.'],['Rank up','Your new tier appears here on its own.']].map((s,i)=>h('div',{className:'box'},h('h3',{},`${i+1}. ${s[0]}`),s[1]))),
-  h('h2',{},'Tier points'),h('div',{className:'modes'},ORDER.map((t,i)=>h('span',{className:'tag'},badge(t),PTS[i]+' pts'))),
-  h('h2',{},'Combat ranks'),h('div',{className:'grid'},RANKS.map(r=>{const b=h('div',{className:'box px'},`◆ ${r[1]}: ${r[0]}+ pts`);b.style.color=r[2];return b}))];
+  return [h('div',{className:'hero'},h('div',{},h('h1',{},'Prove your PvP.',h('br'),h('span',{className:'g'},'Claim your tier. ✨')),
+  h('p',{className:'dim'},'Test against our friendly testers, get placed from LT5 to HT1 and climb the community leaderboard.'),
+  h('a',{className:'btn go',href:INVITE,target:'_blank',rel:'noopener'},'Join the Discord'),h('button',{className:'btn',onclick:e=>copy('.gg/pvpcomm',e.target)},'Copy .gg/pvpcomm'),h('button',{className:'btn',onclick:link},'Link Minecraft')),mascot()),
+  h('div',{className:'grid'},box('🧑‍🎮 Ranked players',D.players.length,0),box('🏅 Tiers given',given,1),box('⚔️ Gamemodes',D.modes.length,2)),
+  h('h2',{},'🏆 Hall of fame'),podium(),
+  h('h2',{},'⭐ Top 10 players'),D.players.length?D.players.slice(0,10).map((p,i)=>row(p,i+1)):h('p',{},'No results yet. Be the first! 🌱'),
+  h('h2',{},'🎮 Gamemodes'),h('div',{className:'grid'},D.modes.map(m=>h('a',{className:'box mode tag px',href:'#leaderboard',onclick:()=>{mode=m}},icon(m),m))),
+  h('h2',{},'🕐 Latest tier tests'),D.recent.length?D.recent.slice(0,8).map(test):h('p',{},'No tests yet.'),
+  h('h2',{},'🌈 How testing works'),h('div',{className:'grid'},[['Verify','Press Verify Profile in the testing channel, or use /linkmc.'],['Queue','Pick your gamemode and join its queue.'],['Fight','A tester from your region opens your test.'],['Rank up','Your new tier appears here on its own.']].map((s,i)=>h('div',{className:'box s'+(i%3)},h('h3',{},`${i+1}. ${s[0]}`),s[1]))),
+  h('h2',{},'💎 Tier points'),h('div',{className:'modes'},ORDER.map((t,i)=>h('span',{className:'tag'},badge(t),PTS[i]+' pts'))),
+  h('h2',{},'👑 Combat ranks'),h('div',{className:'grid'},RANKS.map(r=>{const b=h('div',{className:'box px'},`◆ ${r[1]}: ${r[0]}+ pts`);b.style.color=r[2];return b}))];
 }
 function board(){
   const q=$('find').value.trim().toLowerCase();
@@ -13731,12 +13796,12 @@ function board(){
   const entry=p=>h('button',{onclick:()=>profile(p)},skin('avatar',p,24),h('span',{},p.name),badge(p.tiers[mode]));
   const cols=()=>h('div',{className:'cols'},[1,2,3,4,5].map(n=>h('div',{className:'col'},h('h3',{},'Tier '+n),
     list.filter(p=>p.tiers[mode].endsWith(n)).sort((a,b)=>ORDER.indexOf(a.tiers[mode])-ORDER.indexOf(b.tiers[mode])).map(entry))));
-  return [h('h2',{},(mode||'Overall')+' rankings'),modeBtns(draw),h('p',{},sel),
-    mode?cols():list.length?list.slice(0,100).map(p=>row(p,D.players.indexOf(p)+1)):h('p',{},'No ranked players match.')];
+  return [h('h2',{},'🏆 '+(mode||'Overall')+' rankings'),modeBtns(draw),h('p',{},sel),
+    mode?cols():list.length?list.slice(0,100).map(p=>row(p,D.players.indexOf(p)+1)):h('p',{},'No ranked players match. Try another search! 🔍')];
 }
 function matches(){
   const q=$('find').value.trim().toLowerCase(),list=D.recent.filter(r=>(!mode||r.mode===mode)&&r.name.toLowerCase().includes(q));
-  return [h('h2',{},'Matches'),modeBtns(draw),list.length?list.map(test):h('p',{},'No tier tests recorded for this mode yet.')];
+  return [h('h2',{},'⚔️ Matches'),modeBtns(draw),list.length?list.map(test):h('p',{},'No tier tests recorded for this mode yet.')];
 }
 function draw(){
   if(!D)return;const view={'#leaderboard':board,'#matches':matches}[location.hash]||home;
@@ -13751,6 +13816,66 @@ async function load(){
 onhashchange=()=>{draw();scrollTo(0,0)};
 $('find').oninput=()=>{if($('find').value&&location.hash!=='#leaderboard'&&location.hash!=='#matches')location.hash='leaderboard';else draw()};
 addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT/.test(document.activeElement.tagName)){e.preventDefault();$('find').focus()}});
+
+/* ---------- Music: a cozy chiptune lullaby made live with Web Audio (no files needed) ---------- */
+const Music=(()=>{
+  let ctx,master,timer,step=0,next=0,playing=false,vol=.6;
+  const F={C3:130.81,A2:110,F2:87.31,G2:98,B4:493.88,C5:523.25,D5:587.33,E5:659.25,F5:698.46,G5:783.99,A4:440,A5:880,E4:329.63,G4:392,C4:261.63,F4:349.23,D4:293.66};
+  const BASS=['C3','A2','F2','G2'],CHORD=[['E4','G4','C5'],['E4','A4','C5'],['A4','C5','F5'],['D4','G4','B4']];
+  const MEL=['E5',0,'G5',0,'E5','D5','C5',0,  'A4',0,'C5',0,'E5',0,'D5','C5',  'C5',0,'A4',0,'C5','D5','E5',0,  'D5',0,'G5',0,'E5','D5','B4',0];
+  const EIGHTH=.3;
+  function tone(f,t,d,type,v,out){const o=ctx.createOscillator(),g=ctx.createGain();o.type=type;o.frequency.value=f;
+    g.gain.setValueAtTime(0,t);g.gain.linearRampToValueAtTime(v,t+.02);g.gain.exponentialRampToValueAtTime(.0001,t+d);o.connect(g).connect(out||master);o.start(t);o.stop(t+d+.05)}
+  function schedule(){
+    while(next<ctx.currentTime+.35){
+      const s=step%32,bar=s>>3,k=s%8;
+      if(MEL[s])tone(F[MEL[s]],next,EIGHTH*1.7,'square',.07);
+      if(k===0||k===4)tone(F[BASS[bar]],next,EIGHTH*3,'triangle',.22);
+      if(k===2||k===6){CHORD[bar].forEach((n,i)=>tone(F[n]*2,next+i*.05,.5,'sine',.05))}
+      next+=EIGHTH;step++;
+    }
+  }
+  function boot(){if(ctx)return;ctx=new(window.AudioContext||window.webkitAudioContext)();const lp=ctx.createBiquadFilter();lp.type='lowpass';lp.frequency.value=2600;
+    master=ctx.createGain();master.gain.value=0;master.connect(lp).connect(ctx.destination)}
+  function ui(){const b=$('musbtn');$('mus').classList.toggle('playing',playing);b.textContent=playing?'🎶':'🔇';b.setAttribute('aria-label',playing?'Turn music off':'Turn music on')}
+  function save(){try{localStorage.setItem('music',playing?'on':'off')}catch(e){}}
+  return{
+    start(){boot();ctx.resume();if(playing)return;playing=true;next=ctx.currentTime+.1;timer=setInterval(schedule,100);
+      master.gain.cancelScheduledValues(ctx.currentTime);master.gain.linearRampToValueAtTime(vol*.7,ctx.currentTime+1);ui();save()},
+    stop(){if(!playing)return;playing=false;master.gain.cancelScheduledValues(ctx.currentTime);master.gain.linearRampToValueAtTime(0,ctx.currentTime+.4);
+      setTimeout(()=>{if(!playing){clearInterval(timer);ctx.suspend()}},500);ui();save()},
+    toggle(){playing?this.stop():this.start()},
+    volume(v){vol=v;if(playing)master.gain.linearRampToValueAtTime(vol*.7,ctx.currentTime+.1)},
+    blip(){if(!playing)return;const t=ctx.currentTime,o=ctx.createOscillator(),g=ctx.createGain();o.type='triangle';
+      o.frequency.setValueAtTime(700,t);o.frequency.linearRampToValueAtTime(1050,t+.08);o.frequency.linearRampToValueAtTime(620,t+.22);
+      g.gain.setValueAtTime(.18,t);g.gain.exponentialRampToValueAtTime(.001,t+.25);o.connect(g).connect(ctx.destination);o.start(t);o.stop(t+.3)},
+    get on(){return playing}
+  };
+})();
+$('musbtn').onclick=()=>Music.toggle();
+$('vol').oninput=e=>Music.volume(e.target.value/100);
+let wantMusic=true;try{wantMusic=localStorage.getItem('music')!=='off'}catch(e){}
+if(wantMusic){ // browsers only allow sound after a tap, so music starts on your first click or key press
+  const go=e=>{if(e.target.closest&&e.target.closest('#mus'))return;removeEventListener('pointerdown',go);removeEventListener('keydown',go);Music.start()};
+  addEventListener('pointerdown',go);addEventListener('keydown',go);
+  $('musbtn').title='Music starts when you tap anywhere 🎵';
+}
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&Music.on){Music.stop();Music._resume=true}else if(Music._resume){Music._resume=false;Music.start()}});
+
+/* ---------- Pretty sky: twinkling stars and floating pixel hearts ---------- */
+(function(){
+  const c=$('sky'),x=c.getContext('2d'),COL=['#ff8fc7','#7ff0c8','#ffe27a','#b9a4ff','#ffffff'],HEART=['01010','11111','11111','01110','00100'];let W,H,P=[];
+  function size(){W=c.width=innerWidth;H=c.height=innerHeight;P=Array.from({length:Math.min(70,W/18|0)},(_,i)=>({x:Math.random()*W,y:Math.random()*H,s:2+(Math.random()*2|0),t:Math.random()*6,heart:i%4===0,v:.15+Math.random()*.3,c:COL[i%5]}))}
+  function frame(){x.clearRect(0,0,W,H);
+    for(const p of P){p.t+=.03;x.globalAlpha=.35+.45*Math.abs(Math.sin(p.t));x.fillStyle=p.c;
+      if(p.heart){HEART.forEach((r,j)=>[...r].forEach((v,i)=>{if(v==='1')x.fillRect(p.x+i*p.s,p.y+j*p.s,p.s,p.s)}));if(!CALM){p.y-=p.v;p.x+=Math.sin(p.t)*.3;if(p.y<-20){p.y=H+10;p.x=Math.random()*W}}}
+      else{const s=p.s;x.fillRect(p.x,p.y,s,s);x.fillRect(p.x-s,p.y,s,s);x.fillRect(p.x+s,p.y,s,s);x.fillRect(p.x,p.y-s,s,s);x.fillRect(p.x,p.y+s,s,s)}}
+    x.globalAlpha=1;if(!CALM)requestAnimationFrame(frame)}
+  size();addEventListener('resize',()=>{size();if(CALM)frame()});frame();
+})();
+/* sparkle trail behind the mouse */
+if(!CALM&&matchMedia('(hover:hover)').matches){let last=0;addEventListener('pointermove',e=>{const n=Date.now();if(n-last<70)return;last=n;
+  const s=h('span',{className:'spark'},['✦','✧','♡','·'][Math.random()*4|0]);s.style.cssText=`left:${e.clientX+6}px;top:${e.clientY+6}px;color:${['#ff8fc7','#7ff0c8','#ffe27a','#b9a4ff'][Math.random()*4|0]};font-size:${10+Math.random()*10}px`;document.body.append(s);setTimeout(()=>s.remove(),700)})}
 load();setInterval(load,20000);
 </script></body></html>
 """

@@ -12215,7 +12215,14 @@ def tier_emoji(key: str) -> str:
     return TIER_EMOJIS.get(key, "")  # uploaded pixel icons only, never default emojis
 
 
-POSE = "https://starlightskins.lunareclipse.studio/render/ultimate"
+POSE_BASE = "https://starlightskins.lunareclipse.studio/render"
+# a different pose every time (closest matches to Hero/Relaxed/Point/Stride/Sneak/Cheer/Cool etc.)
+POSES = ("ultimate", "relaxing", "pointing", "walking", "marching", "crouching", "cheering", "crossed",
+         "criss_cross", "lunging", "archer", "kicking", "high_ground", "mojavatar", "default", "cowering")
+
+
+def pose_url(name: str) -> str:
+    return f"{POSE_BASE}/{random.choice(POSES)}/{name}/full"
 
 
 def tier_mark(saved: Optional[str], plain: str) -> str:
@@ -12240,12 +12247,12 @@ async def tier_body(ign: str, account: str, user_id: int) -> str:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
             async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
                 if response.status == 200:
-                    return f"{POSE}/{(await response.json())['name']}/full"
+                    return pose_url((await response.json())['name'])
                 if response.status in (204, 404):
                     return default
     except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as error:
         print(f"Mojang lookup: {error!r}")
-    return f"{POSE}/{ign}/full" if "prem" in account.lower() else default
+    return pose_url(ign) if "prem" in account.lower() else default
 
 
 def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, old: str, tier: str,
@@ -12256,8 +12263,8 @@ def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, 
     mark = tier_mark(cfg.get("result_arrow2"), blue_arrow())
     ign = user.get("ign") or ""
     name = ign or (member.display_name if member else "Player")
-    lines = [f"## {trophy} {discord.utils.escape_markdown(name)}'s Tier Update {trophy}"]
-    for label, value in (("Tester", tester.mention), ("Minecraft Username", f"`{ign or '?'}`"), ("Game Mode", f"`{mode}`"),
+    lines = [f"## {discord.utils.escape_markdown(name)}'s Tier Update {trophy}", f"{mark} {tester.mention}"]
+    for label, value in (("Minecraft Username", f"`{ign or '?'}`"), ("Game Mode", f"`{mode}`"),
                          ("Previous Rank", f"`{old}`"), ("Rank Earned", f"`{tier}`"), ("Region", f"`{user.get('region', '?')}`")):
         lines.append(f"{mark} **{label}:** {value}")
     # custom emojis do not show in embed titles or field names everywhere, so everything is in the description

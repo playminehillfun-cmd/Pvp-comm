@@ -12086,14 +12086,18 @@ def _card_ago(stamp) -> str:
 def render_queue_png(info: dict) -> bytes:
     """The 1200x600 queue card: mode, status, tester faces on the left, the line with faces on the right."""
     from PIL import Image, ImageDraw
-    W, H, ACCENT = 1200, 600, (192, 132, 252)
-    corner = Image.new("RGB", (2, 2), (42, 32, 62))
-    corner.putpixel((1, 1), (10, 10, 20))
-    corner.putpixel((1, 0), (26, 21, 40))
-    corner.putpixel((0, 1), (24, 20, 38))
+    W, H, ACCENT = 1200, 600, (255, 196, 46)
+    corner = Image.new("RGB", (2, 2), (74, 14, 20))
+    corner.putpixel((1, 1), (12, 8, 10))
+    corner.putpixel((1, 0), (34, 12, 16))
+    corner.putpixel((0, 1), (30, 11, 14))
     card = corner.resize((W, H), getattr(Image, "Resampling", Image).BILINEAR)
+    glow = Image.new("RGB", (W, H), (0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((-220, -260, 520, 360), fill=(150, 28, 36))
+    ImageDraw.Draw(glow).ellipse((760, 380, 1300, 760), fill=(120, 80, 10))
+    from PIL import ImageChops, ImageFilter
+    card = ImageChops.add(card, glow.filter(ImageFilter.GaussianBlur(140)).point(lambda v: v * 0.55))
     d = ImageDraw.Draw(card)
-    d.rectangle((0, 0, W, 8), fill=ACCENT)
 
     def text(xy, value, size, fill, anchor="la"):
         d.text(xy, value, font=_card_font(size), fill=fill, anchor=anchor)
@@ -12109,18 +12113,18 @@ def render_queue_png(info: dict) -> bytes:
         return value + "…"
 
     status = info["status"]
-    tone = {"open": (74, 222, 128), "full": (239, 83, 90), "closed": (148, 156, 176)}[status]
+    tone = {"open": (255, 196, 46), "full": (255, 82, 82), "closed": (176, 160, 160)}[status]
     label = {"open": f"OPEN · {info['limit'] - info['count']} SPOTS LEFT",
              "full": "FULL · ALL SPOTS TAKEN", "closed": "CLOSED · NO TESTER ONLINE"}[status]
     pill_w = int(width(label, 20)) + 66
-    d.rounded_rectangle((56, 50, 56 + pill_w, 84), radius=17, fill=tuple(c // 5 + 24 for c in tone))
+    d.rounded_rectangle((56, 50, 56 + pill_w, 84), radius=17, fill=tuple(c // 6 + 22 for c in tone))
     d.ellipse((72, 62, 82, 72), fill=tone)
     text((94, 67), label, 20, tone, "lm")
 
     size = 112
     while width(info["name"], size) > 540 and size > 40:
         size -= 4
-    text((52, 88), info["name"], size, (234, 238, 248))
+    text((52, 88), info["name"], size, (255, 244, 232))
     icon = info.get("icon")
     if icon:
         try:
@@ -12139,36 +12143,36 @@ def render_queue_png(info: dict) -> bytes:
         name, region, skin = testers[0]
         d.rounded_rectangle((48, 282, 216, 450), radius=22, outline=ACCENT, width=4)
         card.paste(_card_face(skin, 152), (56, 290))
-        text((238, 330), f"TESTER · {region}", 16, (140, 146, 168))
-        text((238, 372), clip(name, 44, 450), 44, (234, 238, 248), "lm")
-        text((238, 404), "Press Join Queue below. Your tester", 20, (140, 146, 168))
-        text((238, 430), "will tell you which server to join.", 20, (140, 146, 168))
+        text((238, 330), f"TESTER · {region}", 16, (190, 164, 160))
+        text((238, 372), clip(name, 44, 450), 44, (255, 244, 232), "lm")
+        text((238, 404), "Press Join Queue below. Your tester", 20, (190, 164, 160))
+        text((238, 430), "will tell you which server to join.", 20, (190, 164, 160))
     elif testers:
-        text((56, 268), f"TESTERS · {len(testers)}", 16, (140, 146, 168))
+        text((56, 268), f"TESTERS · {len(testers)}", 16, (190, 164, 160))
         for n, (name, region, skin) in enumerate(testers):
             y = 296 + n * 82
             d.rounded_rectangle((52, y, 124, y + 72), radius=14, outline=ACCENT, width=3)
             card.paste(_card_face(skin, 64), (56, y + 4))
-            text((146, y + 24), clip(name, 32, 470), 32, (234, 238, 248), "lm")
-            text((146, y + 54), f"{region} tester", 18, (140, 146, 168), "lm")
+            text((146, y + 24), clip(name, 32, 470), 32, (255, 244, 232), "lm")
+            text((146, y + 54), f"{region} tester", 18, (190, 164, 160), "lm")
     else:
-        text((56, 300), "Waiting for a tester to start.", 24, (140, 146, 168))
-    text((56, 560), TIER_BRAND, 20, (140, 146, 168), "lm")
+        text((56, 300), "Waiting for a tester to start.", 24, (190, 164, 160))
+    text((56, 560), TIER_BRAND, 20, (190, 164, 160), "lm")
 
-    d.rounded_rectangle((720, 50, 1152, 550), radius=22, fill=(18, 24, 40), outline=(40, 48, 70), width=2)
-    text((748, 88), "IN LINE", 18, (140, 146, 168), "lm")
+    d.rounded_rectangle((720, 50, 1152, 550), radius=22, fill=(24, 12, 16), outline=(120, 40, 40), width=2)
+    text((748, 88), "IN LINE", 18, (190, 164, 160), "lm")
     text((1124, 88), f"{info['count']}/{info['limit']}", 26, ACCENT, "rm")
     players, rows = info["players"], 7
     shown = players[:rows - 1] if info["count"] > rows else players[:rows]
     for n, (name, stamp, skin) in enumerate(shown):
         y = 116 + n * 58
-        d.rounded_rectangle((736, y, 1136, y + 52), radius=12, fill=(46, 36, 74) if n == 0 else (21, 29, 46))
-        text((750, y + 26), f"#{n + 1}", 20, ACCENT if n == 0 else (140, 146, 168), "lm")
+        d.rounded_rectangle((736, y, 1136, y + 52), radius=12, fill=(112, 28, 34) if n == 0 else (36, 18, 22))
+        text((750, y + 26), f"#{n + 1}", 20, ACCENT if n == 0 else (190, 164, 160), "lm")
         card.paste(_card_face(skin, 36), (798, y + 8))
-        text((848, y + 26), clip(name, 22, 236), 22, (234, 238, 248), "lm")
-        text((1122, y + 26), _card_ago(stamp), 18, (140, 146, 168), "rm")
+        text((848, y + 26), clip(name, 22, 236), 22, (255, 244, 232), "lm")
+        text((1122, y + 26), _card_ago(stamp), 18, (190, 164, 160), "rm")
     if not players:
-        text((936, 320), "Nobody is in line", 22, (110, 118, 140), "mm")
+        text((936, 320), "Nobody is in line", 22, (150, 120, 120), "mm")
     elif info["count"] > rows:
         text((936, 116 + (rows - 1) * 58 + 26), f"+{info['count'] - len(shown)} more waiting", 20, ACCENT, "mm")
 

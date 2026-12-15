@@ -12221,8 +12221,6 @@ POSES = ("ultimate", "relaxing", "pointing", "walking", "marching", "crouching",
          "criss_cross", "lunging", "archer", "kicking", "high_ground", "mojavatar", "default", "cowering")
 
 
-def pose_url(name: str) -> str:
-    return f"{POSE_BASE}/{random.choice(POSES)}/{name}/full"
 
 
 def tier_mark(saved: Optional[str], plain: str) -> str:
@@ -12237,22 +12235,38 @@ def blue_arrow() -> str:
     return tier_mark(TIER_ARROW, "\u279C")
 
 
+async def pose_ok(session: aiohttp.ClientSession, url: str) -> bool:
+    """True only if the render service really returns a picture for this pose (a bad pose gives 404)."""
+    try:
+        async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
+            return response.status == 200 and response.headers.get("Content-Type", "").startswith("image")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return False
+
+
 async def tier_body(ign: str, account: str, user_id: int) -> str:
-    """Full player skin of a premium name. Cracked or unknown names get Steve or Alex."""
+    """Full player skin of a premium name in a random pose. Cracked or unknown names get Steve or Alex."""
     base = "https://mc-heads.net/body"
     default = f"{base}/MHF_{'Alex' if user_id % 2 else 'Steve'}/200"
     if "crack" in account.lower() or not re.fullmatch(r"\w{1,16}", ign, re.ASCII):
         return default
+    name = ign
     try:  # ask Mojang whether the name is a real premium account
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
             async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
                 if response.status == 200:
-                    return pose_url((await response.json())['name'])
-                if response.status in (204, 404):
+                    name = (await response.json())["name"]
+                elif response.status in (204, 404):
                     return default
+                elif "prem" not in account.lower():
+                    return default
+            for pose in random.sample(POSES, 3):  # first pose that really renders wins
+                url = f"{POSE_BASE}/{pose}/{name}/full"
+                if await pose_ok(session, url):
+                    return url
     except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as error:
-        print(f"Mojang lookup: {error!r}")
-    return pose_url(ign) if "prem" in account.lower() else default
+        print(f"Skin lookup: {error!r}")
+    return f"{base}/{name}/200"  # always-working fallback so the thumbnail is never empty
 
 
 def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, old: str, tier: str,

@@ -12263,10 +12263,11 @@ def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, 
     mark = tier_mark(cfg.get("result_arrow2"), blue_arrow())
     ign = user.get("ign") or ""
     name = ign or (member.display_name if member else "Player")
-    lines = [f"## {discord.utils.escape_markdown(name)}'s Tier Update {trophy}", f"{mark} {tester.mention}"]
+    lines = [f"## {discord.utils.escape_markdown(name)}'s Tier Update {trophy}", "**Tester:**", tester.mention]
     for label, value in (("Minecraft Username", f"`{ign or '?'}`"), ("Game Mode", f"`{mode}`"),
                          ("Previous Rank", f"`{old}`"), ("Rank Earned", f"`{tier}`"), ("Region", f"`{user.get('region', '?')}`")):
-        lines.append(f"{mark} **{label}:** {value}")
+        lines.append(f"**{label}**")
+        lines.append(value)
     # custom emojis do not show in embed titles or field names everywhere, so everything is in the description
     embed = BareEmbed(description=fit("\n".join(lines), 4096), color=TIER_COLOR)
     embed.set_thumbnail(url=body)

@@ -7656,23 +7656,29 @@ DUEL_COLOR = 0xE5533D
 ARENA_LOCKS: dict = {}
 
 
+def duel_slots(ids: list, size: int) -> str:
+    return "\n".join(f"> \u25C6 <@{ids[n]}>" if n < len(ids) else "> \u25C7 *Waiting...*" for n in range(size))
+
+
+def duel_kit(kit: str) -> str:
+    known = tier_slug(kit) in TIER_ICON_OF
+    return f"{tier_icon(kit) if known else tier_icon('Sword')} **{kit}**"
+
+
 def arena_embed(guild: discord.Guild, data: dict) -> discord.Embed:
     size = int(data["mode"][0])
-    embed = BareEmbed(
-        title=f"\u2694\uFE0F  {data['mode']} DUEL ARENA  \u2694\uFE0F", color=DUEL_COLOR,
-        description=(f"**Pick a side and prove yourself.**\nThe match starts on its own when both teams are full.\n\n"
-                     f"\U0001F3AF **Kit:** `{data.get('kit', 'Any')}`\u2003\U0001F465 **Players:** "
-                     f"`{len(data['red']) + len(data['blue'])}/{size * 2}`\n\u200b"))
-    for team, label in (("red", "\U0001F534 Red Team"), ("blue", "\U0001F535 Blue Team")):
-        rows = [f"`{n + 1}` <@{data[team][n]}>" if n < len(data[team]) else f"`{n + 1}` *Open slot*" for n in range(size)]
-        embed.add_field(name=f"{label}  [{len(data[team])}/{size}]", value="\n".join(rows), inline=True)
-    embed.add_field(name="\u200b\n\U0001F4DC How it works",
-                    value="**1.** Join a team\n**2.** A private match channel opens\n**3.** Both teams confirm the winner",
+    joined = len(data["red"]) + len(data["blue"])
+    bar = "\u25B0" * joined + "\u25B1" * (size * 2 - joined)
+    embed = BareEmbed(color=DUEL_COLOR, description=(
+        f"# {tier_icon('Sword')} {data['mode']} DUEL ARENA\n*Pick a side. Prove yourself.*\n\n"
+        f"**Kit** {blue_arrow()} {duel_kit(data.get('kit', 'Any'))}\n**Lobby** {blue_arrow()} `{bar}` **{joined}/{size * 2}**\n\u200b"))
+    for team, label in (("red", "\U0001F534 RED TEAM"), ("blue", "\U0001F535 BLUE TEAM")):
+        embed.add_field(name=label, value=duel_slots(data[team], size), inline=True)
+    embed.add_field(name="\u200b", value=f"-# Join a team {blue_arrow()} private match channel {blue_arrow()} both teams confirm the winner",
                     inline=False)
     if guild.icon:
         embed.set_thumbnail(url=guild.icon.url)
-    embed.set_footer(text=f"{guild.name} \u2022 Matches started: {data.get('played', 0)}",
-                     icon_url=guild.icon.url if guild.icon else None)
+    embed.set_footer(text=f"{guild.name} \u2022 Matches started: {data.get('played', 0)}")
     return embed
 
 
@@ -7759,12 +7765,13 @@ DUEL_VOTES = {"red": "Red Team won", "blue": "Blue Team won", "cancel": "Cancel 
 
 def duel_ticket_embed(ticket: dict) -> discord.Embed:
     data, votes = ticket["data"], ticket.get("votes", {})
-    embed = BareEmbed(title=f"\u2694\uFE0F {data['mode']} Duel", color=DUEL_COLOR,
-                      description=f"Kit: `{data['kit']}`\nWhen the fight is over, both teams press the same button.")
-    for team, label in (("red", "\U0001F534 Red Team"), ("blue", "\U0001F535 Blue Team")):
-        embed.add_field(name=label, value="\n".join(f"<@{u}>" for u in data[team]), inline=True)
-    embed.add_field(name="Votes", inline=False, value="\n".join(
-        f"**{t.title()}:** {DUEL_VOTES.get(votes.get(t), 'Waiting')}" for t in ("red", "blue")))
+    embed = BareEmbed(color=DUEL_COLOR, description=(
+        f"# {tier_icon('Sword')} {data['mode']} MATCH\n**Kit** {blue_arrow()} {duel_kit(data['kit'])}\n"
+        "When the fight ends, **both teams** press the same button.\n\u200b"))
+    for team, label in (("red", "\U0001F534 RED TEAM"), ("blue", "\U0001F535 BLUE TEAM")):
+        embed.add_field(name=label, value=duel_slots(data[team], len(data[team])), inline=True)
+    embed.add_field(name="\u200b", inline=False, value="\n".join(
+        f"**{t.title()} vote:** `{DUEL_VOTES.get(votes.get(t), 'Waiting')}`" for t in ("red", "blue")))
     return embed
 
 
@@ -7780,12 +7787,14 @@ async def duel_finish(guild: discord.Guild, ticket: dict, winner: str, confirmed
     if not channel:
         return
     lose = "blue" if winner == "red" else "red"
-    embed = BareEmbed(title=f"\U0001F3C6 {data['mode']} Duel Result", color=DUEL_COLOR,
-                      description=f"## {winner.title()} Team wins!")
-    embed.add_field(name="\U0001F451 Winners", value="\n".join(f"<@{u}>" for u in data[winner]), inline=True)
-    embed.add_field(name="\U0001F480 Defeated", value="\n".join(f"<@{u}>" for u in data[lose]), inline=True)
-    embed.add_field(name="Kit", value=f"`{data['kit']}`", inline=False)
-    embed.add_field(name="Confirmed by", value=confirmed, inline=False)
+    embed = BareEmbed(color=0xFFC53D, description=(
+        f"# \U0001F3C6 {winner.upper()} TEAM WINS\n**{data['mode']} Duel** \u2022 {duel_kit(data['kit'])}\n\u200b"))
+    embed.add_field(name="\U0001F451 VICTORS", value="\n".join(f"> <@{u}>" for u in data[winner]), inline=True)
+    embed.add_field(name="\u2694\uFE0F DEFEATED", value="\n".join(f"> <@{u}>" for u in data[lose]), inline=True)
+    embed.add_field(name="\u200b", value=f"-# Confirmed by {confirmed}", inline=False)
+    star = data[winner][0]
+    linked = tier_data(guild.id, "users").get(str(star), {})
+    embed.set_thumbnail(url=await tier_body(linked.get("ign") or "", linked.get("account") or "", star))
     embed.timestamp = datetime.now(timezone.utc)
     try:
         await channel.send(embed=embed, allowed_mentions=NO_PINGS)
@@ -11766,7 +11775,7 @@ async def setup_hub(ctx: commands.Context):
 
 # ---------------- Tier testing (fully GUI: !tiersetup) ----------------
 TIER_TROPHY = "<a:trophy_gif:1581907862752465037>"  # change with /settrophy
-TIER_ARROW = "<:arrow2:1564583114116702339>"  # change with /tierresultarrow
+TIER_ARROW = "<a:Arrow_Blue:1581297813546082446>"  # change with /tierresultarrow
 TIER_POINTS = {"HT1": 60, "LT1": 45, "HT2": 30, "LT2": 20, "HT3": 10, "LT3": 6, "HT4": 4, "LT4": 3, "HT5": 2, "LT5": 1}
 TIER_ORDER = ["LT5", "HT5", "LT4", "HT4", "LT3", "HT3", "LT2", "HT2", "LT1", "HT1"]
 TIER_DEFAULT = {
@@ -11850,7 +11859,7 @@ TIER_ICON_OF = {  # mode slug -> (icon name, plain emoji used until the upload i
     "crystal": ("crystal", "\U0001F48E"), "uhc": ("uhc", "\U0001F49B"), "smp": ("smp", "\U0001F7E2"),
     "cart": ("cart", "\U0001F6D2"), "diamond-smp": ("diasmp", "\U0001F4A0"), "diasmp": ("diasmp", "\U0001F4A0"),
 }
-TIER_SHORT = {"Netherite Pot": "NethOP", "Diamond Pot": "Pot"}  # names shown on the cards
+TIER_SHORT = {"Netherite Pot": "NethOP", "Diamond Pot": "DiaPot"}  # names shown on the cards
 TIER_CHANNELS = {"netherite-pot": "nethpot", "diamond-pot": "diapot", "spear-mace": "spearmace", "diamond-smp": "diasmp"}
 
 
@@ -11872,6 +11881,7 @@ async def tier_load_emojis():
     bot._tier_ready = True
     try:
         have = {x.name.lower(): str(x) for x in await bot.fetch_application_emojis()}
+        bot._app_ids = set(re.findall(r":(\d+)>", " ".join(have.values())))
         for key, png in TIER_PNG.items():
             name = f"mx_mc_{key}"
             try:
@@ -11879,6 +11889,7 @@ async def tier_load_emojis():
                     await bot.create_application_emoji(name=name, image=base64.b64decode(png)))
             except discord.HTTPException as error:
                 print(f"Waitlist emoji {name}: {error!r}")
+        print(f"Waitlist icons loaded: {len(TIER_EMOJIS)}/{len(TIER_PNG)}", flush=True)
         for letter, gif in TIER_GIF.items():
             name = f"mx_tb_{letter.lower()}"
             try:
@@ -11914,7 +11925,7 @@ def tier_embed(title: str, text: str) -> discord.Embed:
 
 
 def tier_lines(*pairs) -> str:
-    return "\n".join(f"> {arrow()} **{a}:** {b}" for a, b in pairs)
+    return "\n".join(f"> {blue_arrow()} **{a}:** {b}" for a, b in pairs)
 
 
 def tier_button(label: str, custom_id: str, style=discord.ButtonStyle.secondary) -> discord.ui.Button:
@@ -12204,6 +12215,21 @@ def tier_emoji(key: str) -> str:
     return TIER_EMOJIS.get(key, "")  # uploaded pixel icons only, never default emojis
 
 
+POSE = "https://starlightskins.lunareclipse.studio/render/ultimate"
+
+
+def tier_mark(saved: Optional[str], plain: str) -> str:
+    """A saved custom emoji only if the bot can really show it, so :name: never appears as text."""
+    found = re.fullmatch(r"<a?:\w+:(\d+)>", saved or "")
+    if found and (bot.get_emoji(int(found[1])) or found[1] in getattr(bot, "_app_ids", set())):
+        return saved
+    return plain
+
+
+def blue_arrow() -> str:
+    return tier_mark(TIER_ARROW, "\u279C")
+
+
 async def tier_body(ign: str, account: str, user_id: int) -> str:
     """Full player skin of a premium name. Cracked or unknown names get Steve or Alex."""
     base = "https://mc-heads.net/body"
@@ -12214,19 +12240,20 @@ async def tier_body(ign: str, account: str, user_id: int) -> str:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
             async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
                 if response.status == 200:
-                    return f"{base}/{(await response.json())['id']}/200"
+                    return f"{POSE}/{(await response.json())['name']}/full"
                 if response.status in (204, 404):
                     return default
     except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as error:
         print(f"Mojang lookup: {error!r}")
-    return f"{base}/{ign}/200" if "prem" in account.lower() else default
+    return f"{POSE}/{ign}/full" if "prem" in account.lower() else default
 
 
 def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, old: str, tier: str,
                      tester: discord.abc.User, body: str) -> discord.Embed:
     member = guild.get_member(user_id)
     cfg = tier_cfg(guild.id)
-    trophy, mark = cfg.get("trophy") or TIER_TROPHY, cfg.get("result_arrow") or TIER_ARROW
+    trophy = tier_mark(cfg.get("trophy") or TIER_TROPHY, "\U0001F3C6")
+    mark = tier_mark(cfg.get("result_arrow2"), blue_arrow())
     ign = user.get("ign") or ""
     name = ign or (member.display_name if member else "Player")
     lines = [f"## {trophy} {discord.utils.escape_markdown(name)}'s Tier Update {trophy}"]
@@ -12681,7 +12708,7 @@ async def settrophy(ctx: commands.Context, emoji: str):
 @admin_command("tierresultarrow", "Set the arrow emoji of tier result lines")
 @app_commands.describe(emoji="A custom emoji")
 async def tierresultarrow(ctx: commands.Context, emoji: str):
-    await tier_set_emoji(ctx, "result_arrow", emoji, "Arrow")
+    await tier_set_emoji(ctx, "result_arrow2", emoji, "Arrow")
 
 
 def may_tierreset(guild_id: int, user_id: int) -> bool:

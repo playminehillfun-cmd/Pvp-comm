@@ -7814,10 +7814,11 @@ async def duel_finish(guild: discord.Guild, ticket: dict, winner: str, confirmed
     embed.add_field(name="\u200b", value=f"-# Confirmed by {confirmed}", inline=False)
     star = data[winner][0]
     linked = tier_data(guild.id, "users").get(str(star), {})
-    embed.set_thumbnail(url=await tier_body(linked.get("ign") or "", linked.get("account") or "", star))
+    thumb, png = await tier_thumb(linked.get("ign") or "", linked.get("account") or "", star)
+    embed.set_thumbnail(url=thumb)
     embed.timestamp = datetime.now(timezone.utc)
     try:
-        await channel.send(embed=embed, allowed_mentions=NO_PINGS)
+        await channel.send(embed=embed, allowed_mentions=NO_PINGS, **skin_file(png))
     except discord.HTTPException as error:
         print(f"Duel result: {error!r}")
 
@@ -12235,14 +12236,6 @@ def tier_emoji(key: str) -> str:
     return TIER_EMOJIS.get(key, "")  # uploaded pixel icons only, never default emojis
 
 
-POSE_BASE = "https://starlightskins.lunareclipse.studio/render"
-# a different pose every time (closest matches to Hero/Relaxed/Point/Stride/Sneak/Cheer/Cool etc.)
-POSES = ("ultimate", "default", "relaxing", "crossed", "walking", "marching", "pointing", "cheering",
-         "lunging", "crouching", "criss_cross", "archer", "kicking", "isometric")
-
-
-
-
 def tier_mark(saved: Optional[str], plain: str) -> str:
     """A saved custom emoji only if the bot can really show it, so :name: never appears as text."""
     found = re.fullmatch(r"<a?:\w+:(\d+)>", saved or "")
@@ -12255,28 +12248,253 @@ def blue_arrow() -> str:
     return tier_mark(TIER_ARROW, "\u279C")
 
 
-async def tier_body(ign: str, account: str, user_id: int) -> str:
-    """Full player skin of a premium name in a random pose. Cracked or unknown names get Steve or Alex."""
+# ---- 3D skin renderer (pure python, no Pillow needed): renders a Minecraft skin in a Dab pose ----
+import math  # noqa: E402
+import struct  # noqa: E402
+import zlib  # noqa: E402
+
+
+def png_decode(data: bytes):
+    """Decode an 8-bit non-interlaced PNG into (width, height, rows of RGBA tuples)."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a png")
+    pos, chunks, idat, plte, trns = 8, {}, b"", None, None
+    while pos < len(data):
+        size, kind = struct.unpack(">I4s", data[pos:pos + 8])
+        body = data[pos + 8:pos + 8 + size]
+        pos += 12 + size
+        if kind == b"IHDR":
+            chunks["ihdr"] = body
+        elif kind == b"IDAT":
+            idat += body
+        elif kind == b"PLTE":
+            plte = body
+        elif kind == b"tRNS":
+            trns = body
+    width, height, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", chunks["ihdr"])
+    if depth != 8 or interlace:
+        raise ValueError("unsupported png")
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
+    stride = width * channels
+    raw = zlib.decompress(idat)
+    rows, prev, pos = [], bytearray(stride), 0
+    for _ in range(height):
+        ftype = raw[pos]
+        line = bytearray(raw[pos + 1:pos + 1 + stride])
+        pos += 1 + stride
+        if ftype == 1:
+            for i in range(channels, stride):
+                line[i] = (line[i] + line[i - channels]) & 255
+        elif ftype == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 255
+        elif ftype == 3:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 255
+        elif ftype == 4:
+            for i in range(stride):
+                a = line[i - channels] if i >= channels else 0
+                b, c = prev[i], (prev[i - channels] if i >= channels else 0)
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+        prev = line
+        row = []
+        for x in range(width):
+            px = line[x * channels:(x + 1) * channels]
+            if ctype == 6:
+                row.append((px[0], px[1], px[2], px[3]))
+            elif ctype == 2:
+                row.append((px[0], px[1], px[2], 255))
+            elif ctype == 0:
+                row.append((px[0], px[0], px[0], 255))
+            elif ctype == 4:
+                row.append((px[0], px[0], px[0], px[1]))
+            else:
+                i = px[0]
+                row.append((plte[i * 3], plte[i * 3 + 1], plte[i * 3 + 2], trns[i] if trns and i < len(trns) else 255))
+        rows.append(row)
+    return width, height, rows
+
+
+def png_encode(width: int, height: int, rows) -> bytes:
+    raw = bytearray()
+    for row in rows:
+        raw.append(0)
+        for r, g, b, a in row:
+            raw += bytes((r, g, b, a))
+
+    def chunk(kind, body):
+        return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b""))
+
+
+def _skin_pixels(data: bytes):
+    width, height, rows = png_decode(data)
+    if width != 64 or height not in (32, 64):
+        raise ValueError("odd skin size")
+    if height == 32:  # old skins: copy the right limbs to the left, mirrored
+        rows = [list(r) for r in rows] + [[(0, 0, 0, 0)] * 64 for _ in range(32)]
+
+        def mirror(src, dst, w, h, fx, fy):  # copy a limb's six faces mirrored
+            for y in range(h):
+                for x in range(w):
+                    rows[dst[1] + y][dst[0] + x] = rows[src[1] + y][src[0] + (w - 1 - x)]
+        for (sx, sy, dx, dy) in ((0, 16, 16, 48), (40, 16, 32, 48)):
+            faces = ((4, 0, 4, 4), (8, 0, 4, 4), (0, 4, 4, 12), (4, 4, 4, 12), (8, 4, 4, 12), (12, 4, 4, 12))
+            swap = {0: 0, 1: 1, 2: 4, 3: 3, 4: 2, 5: 5}  # right<->left faces swap places
+            for i, (fx, fy, fw, fh) in enumerate(faces):
+                tx, ty, _, _ = faces[swap[i]]
+                for y in range(fh):
+                    for x in range(fw):
+                        rows[dy + ty + y][dx + tx + x] = rows[sy + fy + y][sx + fx + (fw - 1 - x)]
+    return rows
+
+
+def _faces(c, g, uvd, base):
+    """Six faces of a box centred on c with geometry size g=(w,h,d); texture layout from uvd=(w,h,d) at base (u,v)."""
+    (cx, cy, cz), (gw, gh, gd), (w, h, d), (u, v) = c, g, uvd, base
+    x0, x1, y0, y1, z0, z1 = cx - gw / 2, cx + gw / 2, cy - gh / 2, cy + gh / 2, cz - gd / 2, cz + gd / 2
+    return [
+        ((x0, y1, z1), (gw, 0, 0), (0, -gh, 0), (u + d, v + d, w, h)),            # front
+        ((x1, y1, z0), (-gw, 0, 0), (0, -gh, 0), (u + 2 * d + w, v + d, w, h)),   # back
+        ((x0, y1, z0), (0, 0, gd), (0, -gh, 0), (u, v + d, d, h)),                # character's right side
+        ((x1, y1, z1), (0, 0, -gd), (0, -gh, 0), (u + d + w, v + d, d, h)),       # character's left side
+        ((x0, y1, z0), (gw, 0, 0), (0, 0, gd), (u + d, v, w, d)),                 # top
+        ((x0, y0, z1), (gw, 0, 0), (0, 0, -gd), (u + d + w, v, w, d)),            # bottom
+    ]
+
+
+def _rot(vec, rx, ry, rz):
+    x, y, z = vec
+    if rz:
+        c, s = math.cos(rz), math.sin(rz)
+        x, y = x * c - y * s, x * s + y * c
+    if rx:
+        c, s = math.cos(rx), math.sin(rx)
+        y, z = y * c - z * s, y * s + z * c
+    if ry:
+        c, s = math.cos(ry), math.sin(ry)
+        x, z = x * c + z * s, -x * s + z * c
+    return (x, y, z)
+
+
+DAB_POSE = {  # rotations in degrees (x, y, z) per body part
+    "armR": (-112, 28, 0), "armL": (0, 0, 140), "head": (45, -40, -10),
+}
+
+
+def render_dab(skin_png: bytes, slim: bool = False, out_w: int = 240, out_h: int = 320) -> bytes:
+    """Render the skin in a Dab pose; returns a transparent PNG."""
+    tex = _skin_pixels(skin_png)
+    aw = 3 if slim else 4
+    rad = math.radians
+    parts = [  # name, pivot, centre offset from pivot, size, uv, overlay uv
+        ("legR", (-2, 12, 0), (0, -6, 0), (4, 12, 4), (0, 16), (0, 32)),
+        ("legL", (2, 12, 0), (0, -6, 0), (4, 12, 4), (16, 48), (0, 48)),
+        ("body", (0, 24, 0), (0, -6, 0), (8, 12, 4), (16, 16), (16, 32)),
+        ("armR", (-4 - aw / 2, 22, 0), (0, -4, 0), (aw, 12, 4), (40, 16), (40, 32)),
+        ("armL", (4 + aw / 2, 22, 0), (0, -4, 0), (aw, 12, 4), (32, 48), (48, 48)),
+        ("head", (0, 24, 0), (0, 4, 0), (8, 8, 8), (0, 0), (32, 0)),
+    ]
+    cam = (rad(8), rad(-18), 0)
+    ss = 2
+    W, H = out_w * ss, out_h * ss
+    scale = 7.6 * ss
+    ox, oy = W / 2, H * 0.53
+    polys = []
+    for name, pivot, centre, size, uv, ov in parts:
+        rot = tuple(rad(a) for a in DAB_POSE.get(name, (0, 0, 0)))
+        for base, grow in ((uv, 0.0), (ov, 0.5 if name == "head" else 0.25)):
+            geo = tuple(n + grow * 2 for n in size)
+            for o, a, b, rect in _faces(centre, geo, size, base):
+                o = _rot(o, *rot)
+                o = _rot((o[0] + pivot[0], o[1] + pivot[1] - 16, o[2] + pivot[2]), *cam)
+                a, b = _rot(_rot(a, *rot), *cam), _rot(_rot(b, *rot), *cam)
+                if b[0] * a[1] - b[1] * a[0] <= 0:  # facing away from the camera
+                    continue
+                polys.append((o, a, b, rect))
+    zbuf = [-1e9] * (W * H)
+    img = [None] * (W * H)
+    for (o, a, b, (tx, ty, tw, th)) in polys:
+        p0x, p0y = ox + o[0] * scale, oy - o[1] * scale
+        ax, ay, bx, by = a[0] * scale, -a[1] * scale, b[0] * scale, -b[1] * scale
+        det = ax * by - ay * bx
+        if abs(det) < 1e-6:
+            continue
+        xs = (p0x, p0x + ax, p0x + bx, p0x + ax + bx)
+        ys = (p0y, p0y + ay, p0y + by, p0y + ay + by)
+        for py in range(max(0, int(min(ys))), min(H, int(max(ys)) + 1)):
+            for px in range(max(0, int(min(xs))), min(W, int(max(xs)) + 1)):
+                dx, dy = px + 0.5 - p0x, py + 0.5 - p0y
+                s, t = (dx * by - dy * bx) / det, (ax * dy - ay * dx) / det
+                if 0 <= s < 1 and 0 <= t < 1:
+                    z = o[2] + s * a[2] + t * b[2]
+                    i = py * W + px
+                    if z > zbuf[i]:
+                        color = tex[ty + int(t * th)][tx + int(s * tw)]
+                        if color[3] >= 128:
+                            zbuf[i], img[i] = z, color
+    rows = []
+    for y in range(out_h):
+        row = []
+        for x in range(out_w):
+            r = g = bl = n = 0
+            for dy in range(ss):
+                for dx in range(ss):
+                    c = img[(y * ss + dy) * W + x * ss + dx]
+                    if c:
+                        r, g, bl, n = r + c[0], g + c[1], bl + c[2], n + 1
+            row.append((r // n, g // n, bl // n, 255 * n // (ss * ss)) if n else (0, 0, 0, 0))
+        rows.append(row)
+    return png_encode(out_w, out_h, rows)
+
+
+async def skin_texture(uuid: str):
+    """Skin png bytes and slim flag of a premium account, straight from Mojang."""
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+        async with session.get(f"https://sessionserver.mojang.com/session/minecraft/profile/{uuid}") as response:
+            if response.status != 200:
+                return None, False
+            profile = await response.json()
+        for prop in profile.get("properties", []):
+            if prop.get("name") == "textures":
+                skin = json.loads(base64.b64decode(prop["value"])).get("textures", {}).get("SKIN")
+                if skin:
+                    async with session.get(skin["url"]) as image:
+                        if image.status == 200:
+                            return await image.read(), (skin.get("metadata") or {}).get("model") == "slim"
+    return None, False
+
+
+async def tier_thumb(ign: str, account: str, user_id: int):
+    """(thumbnail url, png bytes or None). Premium names are rendered in the Dab pose by the bot itself;
+    cracked or unknown names get Steve or Alex."""
     base = "https://mc-heads.net/body"
     default = f"{base}/MHF_{'Alex' if user_id % 2 else 'Steve'}/200"
     if "crack" in account.lower() or not re.fullmatch(r"\w{1,16}", ign, re.ASCII):
-        return default
-    name = ign
-    try:  # ask Mojang whether the name is a real premium account
+        return default, None
+    try:
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
             async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
-                if response.status == 200:
-                    name = (await response.json())["name"]
-                elif response.status in (204, 404):
-                    return default
-                elif "prem" not in account.lower():
-                    return default
-    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError) as error:
-        print(f"Mojang lookup: {error!r}")
-        if "prem" not in account.lower():
-            return default
-    # no pre-check of the render: the render site can be slow, and a slow check made every result fall back
-    return f"{POSE_BASE}/{random.choice(POSES)}/{name}/full"
+                if response.status != 200:
+                    return default, None
+                found = await response.json()
+        skin, slim = await skin_texture(found["id"])
+        if skin:
+            png = await asyncio.get_running_loop().run_in_executor(None, render_dab, skin, slim)
+            return "attachment://skin.png", png
+        return f"{base}/{found['name']}/200", None
+    except Exception as error:  # a broken render must never stop the result card
+        print(f"Skin render: {error!r}")
+    return default, None
+
+
+def skin_file(png: Optional[bytes]) -> dict:
+    """kwargs for a send() call that attaches the rendered skin (a fresh File every time)."""
+    return {"file": discord.File(io.BytesIO(png), filename="skin.png")} if png else {}
 
 
 def tier_result_card(guild: discord.Guild, user_id: int, user: dict, mode: str, old: str, tier: str,
@@ -12330,13 +12548,13 @@ async def tier_apply(guild: discord.Guild, user_id: int, mode: str, tier: str, t
             await member.add_roles(role, reason="Tier test result")
         except discord.HTTPException as error:
             print(f"Tier role: {error!r}")
-    body = await tier_body(user.get("ign") or "", user.get("account") or "", user_id)
+    body, skin_png = await tier_thumb(user.get("ign") or "", user.get("account") or "", user_id)
     card_embed = tier_result_card(guild, user_id, user, mode, old, tier, tester, body)
     channel = guild.get_channel(cfg.get("results") or 0)
     if channel:
         try:
             message = await channel.send(f"<@{user_id}>", embed=card_embed,
-                                         allowed_mentions=discord.AllowedMentions(users=True))
+                                         allowed_mentions=discord.AllowedMentions(users=True), **skin_file(skin_png))
             for reaction in tier_reactions(tier):
                 try:  # one unusable emoji must not stop the others
                     await message.add_reaction(reaction)
@@ -12346,7 +12564,8 @@ async def tier_apply(guild: discord.Guild, user_id: int, mode: str, tier: str, t
             print(f"Tier result: {error!r}")
     if member:
         try:
-            await member.send(f"Your result in **{discord.utils.escape_markdown(guild.name)}**", embed=card_embed)
+            await member.send(f"Your result in **{discord.utils.escape_markdown(guild.name)}**", embed=card_embed,
+                              **skin_file(skin_png))
         except discord.HTTPException:
             pass
 

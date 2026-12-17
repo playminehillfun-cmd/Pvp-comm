@@ -12024,33 +12024,21 @@ def tier_queue_card(guild: discord.Guild, mode: str) -> tuple:
 TIER_QUEUE_LIMIT = 30  # players that can wait in one gamemode queue
 TIER_MAX_TESTERS = 3  # testers that can test one gamemode at the same time
 TIER_BRAND = "PvP Community"  # small name in the corner of the queue card
-_FACE_CACHE: dict = {}  # (name, cracked, parity) -> (time made, skin png or None)
 TIER_CARD_LOCKS: dict = {}
 
 
-async def tier_skin(ign: str, account: str, user_id: int):
-    """Skin png of a player: premium names get their own skin, cracked or unknown names get Steve or Alex."""
-    cracked = "crack" in (account or "").lower() or not re.fullmatch(r"\w{1,16}", ign or "", re.ASCII)
-    key = (ign.lower(), cracked, user_id % 2 if cracked else 0)
-    hit = _FACE_CACHE.get(key)
-    if hit and time.time() - hit[0] < (1800 if hit[1] else 300):
-        return hit[1]
-    skin = None
-    if not cracked:
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
-                async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
-                    if response.status == 200:
-                        skin, _ = await skin_texture((await response.json())["id"])
-        except Exception as error:
-            print(f"Queue skin {ign}: {error!r}")
-    found = skin is not None
-    if skin is None:
-        skin, _ = await default_skin(bool(user_id % 2))
-    if len(_FACE_CACHE) > 200:
-        _FACE_CACHE.pop(next(iter(_FACE_CACHE)))
-    _FACE_CACHE[key] = (time.time() if found or cracked else time.time() - 1500, skin)
-    return skin
+async def tier_skin(ign: str, user_id: int, guild_id: int = 0):
+    """Skin png of a player (premium or cracked), or Steve or Alex."""
+    user = tier_data(guild_id, "users").get(str(user_id), {}) if guild_id else {}
+    key = skin_key(user, ign)
+    if key == "MHF_Steve" and user_id % 2:
+        key = "MHF_Alex"
+    try:
+        skin, _ = await web_skin(key)
+        return skin
+    except Exception as error:
+        print(f"Queue skin {ign}: {error!r}")
+    return None
 
 
 def _card_font(size: int):
@@ -12195,7 +12183,7 @@ async def tier_queue_image(guild: discord.Guild, mode: str):
         user = users.get(str(uid), {})
         member = guild.get_member(int(uid))
         name = user.get("ign") or (member.display_name if member else fallback)
-        return name, await tier_skin(name, user.get("account", "") if user.get("ign") else "cracked", int(uid))
+        return name, await tier_skin(user.get("ign") or "", int(uid), guild.id)
 
     tester_ids, player_ids = list(testers)[:TIER_MAX_TESTERS], waiting[:7]
     found = await asyncio.gather(*(look(int(t), "Tester") for t in tester_ids), *(look(u, "Player") for u in player_ids))
@@ -12611,10 +12599,10 @@ def png_decode(data: bytes):
         elif kind == b"tRNS":
             trns = body
     width, height, depth, ctype, _, _, interlace = struct.unpack(">IIBBBBB", chunks["ihdr"])
-    if depth != 8 or interlace:
+    if interlace or (depth != 8 and not (depth in (1, 2, 4) and ctype in (0, 3))):
         raise ValueError("unsupported png")
     channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[ctype]
-    stride = width * channels
+    stride = (width * channels * depth + 7) // 8
     raw = zlib.decompress(idat)
     rows, prev, pos = [], bytearray(stride), 0
     for _ in range(height):
@@ -12639,6 +12627,10 @@ def png_decode(data: bytes):
                 pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
                 line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
         prev = line
+        if depth < 8:  # several pixels per byte: spread them out to one value each
+            line = [(line[x * depth // 8] >> (8 - depth - x * depth % 8)) & ((1 << depth) - 1) for x in range(width)]
+            if ctype == 0:
+                line = [v * 255 // ((1 << depth) - 1) for v in line]
         row = []
         for x in range(width):
             px = line[x * channels:(x + 1) * channels]
@@ -12844,7 +12836,25 @@ def _card_logo(rows, size: int):
                 row[j + c] = int(round(colour * alpha + row[j + c] * (1 - alpha)))
 
 
-def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose: str = "hero", crop: bool = False) -> bytes:
+CROWN_COLOURS = {"gold": (255, 201, 56), "silver": (205, 214, 230), "bronze": (222, 138, 70)}
+
+
+def _crown_boxes():
+    """(centre from the head pivot, size, is jewel) of the boxes that make a crown sitting on the head."""
+    boxes = [((0, 9.0, 4.3), (9.4, 1.9, 0.8), False), ((0, 9.0, -4.3), (9.4, 1.9, 0.8), False),
+             ((-4.3, 9.0, 0), (0.8, 1.9, 7.8), False), ((4.3, 9.0, 0), (0.8, 1.9, 7.8), False)]
+    for x in (-4.2, 4.2):  # corner points
+        for z in (-4.3, 4.3):
+            boxes += [((x, 10.6, z), (1.2, 1.4, 0.8), False), ((x, 11.6, z), (0.6, 0.7, 0.8), False)]
+    for z in (-4.3, 4.3):  # tall points, front and back
+        boxes += [((0, 10.9, z), (2.0, 2.0, 0.8), False), ((0, 12.4, z), (1.0, 1.1, 0.8), False)]
+    for x in (-4.3, 4.3):  # tall points, sides
+        boxes += [((x, 10.9, 0), (0.8, 2.0, 2.0), False), ((x, 12.4, 0), (0.8, 1.1, 1.0), False)]
+    return boxes + [((0, 9.0, 4.8), (1.4, 1.2, 0.3), True)]
+
+
+def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose: str = "hero", crop: bool = False,
+                crown: str = "") -> bytes:
     """The skin as a square red card in a pose of CARD_POSES, with a floor shadow and no logo. Returns a PNG."""
     pose_map = CARD_POSES.get(pose) or CARD_POSES["hero"]
     tex = _skin_pixels(skin_png)
@@ -12861,7 +12871,8 @@ def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose
     ]
     cam = tuple(rad(a) for a in CARD_CAMERA)
     ss = 2
-    cx0, cy0, cx1, cy1 = (int(v * k) for v in (330, 330, 870, 800))  # window around the figure and its shadow
+    window = (295, 270, 905, 800) if crown in CROWN_COLOURS else (330, 330, 870, 800)  # a crown needs more headroom
+    cx0, cy0, cx1, cy1 = (int(v * k) for v in window)  # window around the figure and its shadow
     W, H = (cx1 - cx0) * ss, (cy1 - cy0) * ss
     scale = CARD_SCALE * k * ss
     ox, oy = (CARD_CENTER[0] * k - cx0) * ss, (CARD_CENTER[1] * k - cy0) * ss
@@ -12889,12 +12900,27 @@ def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose
                 nx, ny, nz = (b[1] * a[2] - b[2] * a[1], b[2] * a[0] - b[0] * a[2], b[0] * a[1] - b[1] * a[0])
                 length = math.sqrt(nx * nx + ny * ny + nz * nz) or 1
                 lit = max(0.0, (nx * light[0] + ny * light[1] + nz * light[2]) / length)
-                polys.append((o, a, b, rect, CARD_AMBIENT + (1 - CARD_AMBIENT) * lit))
+                polys.append((o, a, b, rect, CARD_AMBIENT + (1 - CARD_AMBIENT) * lit, tex))
+
+    if crown in CROWN_COLOURS:  # moves with the head, so it stays on it in every pose
+        rot = tuple(rad(a) for a in pose_map.get("head", (0, 0, 0)))
+        for centre, dims, jewel in _crown_boxes():
+            paint = [[(225, 30, 60, 255) if jewel else CROWN_COLOURS[crown] + (255,)] * 4] * 2
+            for o, a, b, rect in _faces(centre, dims, (1, 1, 1), (0, 0)):
+                o, a, b = _rot(o, *rot), _rot(a, *rot), _rot(b, *rot)
+                o = (o[0], o[1] + 24 - 16, o[2])
+                casters.append((o, a, b))
+                av, bv = _rot(a, *cam), _rot(b, *cam)
+                if bv[0] * av[1] - bv[1] * av[0] <= 0:
+                    continue
+                n = (b[1] * a[2] - b[2] * a[1], b[2] * a[0] - b[0] * a[2], b[0] * a[1] - b[1] * a[0])
+                lit = max(0.0, sum(p * q for p, q in zip(n, light)) / (math.sqrt(sum(p * p for p in n)) or 1))
+                polys.append((o, a, b, rect, 0.72 + 0.28 * lit, paint))
 
     zbuf = [-1e9] * (W * H)
     img = [None] * (W * H)
     lo, hi = [W] * H, [-1] * H
-    for o, a, b, (tx, ty, tw, th), shade in polys:
+    for o, a, b, (tx, ty, tw, th), shade, sheet in polys:
         x0, y0, z0 = view(o)
         xa, ya, za = view((o[0] + a[0], o[1] + a[1], o[2] + a[2]))
         xb, yb, zb = view((o[0] + b[0], o[1] + b[1], o[2] + b[2]))
@@ -12910,7 +12936,7 @@ def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose
                 i = row + px
                 if z > zbuf[i]:
                     si, ti = int(s * tw), int(t * th)
-                    c = tex[ty + (0 if ti < 0 else th - 1 if ti >= th else ti)][
+                    c = sheet[ty + (0 if ti < 0 else th - 1 if ti >= th else ti)][
                         tx + (0 if si < 0 else tw - 1 if si >= tw else si)]
                     if c[3] >= 128:
                         zbuf[i] = z
@@ -13032,24 +13058,16 @@ def render_card_cached(skin: bytes, slim: bool, pose: str = "hero") -> bytes:
 
 
 async def tier_thumb(ign: str, account: str, user_id: int, guild_id: int = 0):
-    """(thumbnail url, png bytes or None). The bot draws the red skin card itself: premium names with their own
-    skin, cracked or unknown names with Steve or Alex (picked by the Discord id)."""
+    """(thumbnail url, png bytes or None). The bot draws the red skin card itself with the player's skin
+    (premium or cracked, see web_skin), or Steve or Alex (picked by the Discord id)."""
     alex = bool(user_id % 2)
     fallback = f"https://mc-heads.net/body/MHF_{'Alex' if alex else 'Steve'}/200"
-    skin, slim = None, False
-    if "crack" not in account.lower() and re.fullmatch(r"\w{1,16}", ign, re.ASCII):
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
-                async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{ign}") as response:
-                    if response.status == 200:
-                        skin, slim = await skin_texture((await response.json())["id"])
-        except Exception as error:
-            print(f"Skin lookup: {error!r}")
-    if skin is None:
-        skin, slim = await default_skin(alex)
-    if skin is None:
-        return fallback, None
-    try:  # a broken render must never stop the result card
+    user = tier_data(guild_id, "users").get(str(user_id), {}) if guild_id else {}
+    key = skin_key(user, ign)
+    if key == "MHF_Steve" and alex:
+        key = "MHF_Alex"
+    try:  # a broken lookup or render must never stop the result card
+        skin, slim = await web_skin(key)
         chosen = (get_setting(guild_id, "tiers") or {}).get("card_pose") if guild_id else None
         pose = card_pose_for(chosen, ign or str(user_id))
         png = await asyncio.get_running_loop().run_in_executor(None, render_card_cached, skin, slim, pose)
@@ -13631,6 +13649,35 @@ async def linkmc(ctx: commands.Context, ign: str, region: str, account: str = "p
     await ctx.send(st(f"Linked Minecraft account `{ign}`."), ephemeral=True)
 
 
+@bot.hybrid_command(name="setskin", description="Choose the skin the website and cards show for you")
+@commands.guild_only()
+@app_commands.guild_only()
+@app_commands.describe(source="A Minecraft username to copy the skin of, or reset", image="Or upload your skin png (64x64)")
+async def setskin(ctx: commands.Context, source: str = "", image: Optional[discord.Attachment] = None):
+    users = tier_data(ctx.guild.id, "users")
+    user = users.setdefault(str(ctx.author.id), {})
+    if image:
+        data = await image.read() if image.size <= 100_000 else None
+        if not _usable_skin(data):
+            return await ctx.send(st("That is not a skin file. Upload the 64x64 png of your skin."), ephemeral=True)
+        user["skin_png"] = base64.b64encode(data).decode()
+        user.pop("skin_name", None)
+        done = "Your uploaded skin is saved."
+    elif source.lower() == "reset":
+        user.pop("skin_png", None)
+        user.pop("skin_name", None)
+        done = "Your skin now follows your linked Minecraft name."
+    elif re.fullmatch(r"\w{3,16}", source, re.ASCII):
+        user["skin_name"] = source
+        user.pop("skin_png", None)
+        done = f"Your skin is now copied from `{source}`."
+    else:
+        return await ctx.send(st("Give a username, attach a skin png, or use reset."), ephemeral=True)
+    user.setdefault("name", ctx.author.display_name)
+    tier_save(ctx.guild.id, "users", users)
+    await ctx.send(st(done + " Refresh the website to see it."), ephemeral=True)
+
+
 # ---------------- Tier website ----------------
 def tier_web_data() -> dict:
     """Public data only: names, regions, tiers and points. No Discord IDs."""
@@ -13650,9 +13697,8 @@ def tier_web_data() -> dict:
             continue
         member = guild.get_member(int(uid))
         ign = user.get("ign") or ""
-        premium = "crack" not in str(user.get("account", "")).lower() and re.fullmatch(r"\w{1,16}", ign, re.ASCII)
         players.append({"name": ign or (member.display_name if member else user.get("name", "Player")),
-                        "region": user.get("region", "?"), "skin": ign if premium else "MHF_Steve",
+                        "region": user.get("region", "?"), "skin": skin_key(user, ign),
                         "tiers": tiers, "points": sum(TIER_POINTS[t] for t in tiers.values())})
     players.sort(key=lambda p: (-p["points"], p["name"].lower()))
     return {"server": guild.name, "icon": guild.icon.url if guild.icon else "", "modes": modes,
@@ -13699,27 +13745,63 @@ def _fallback_skin() -> bytes:
     return png_encode(64, 64, rows)
 
 
+def skin_key(user: dict, ign: str) -> str:
+    """Public id of the skin to show: an uploaded one, else the name picked with /setskin, else the linked name."""
+    if user.get("skin_png"):
+        return f"SKIN_{zlib.crc32(base64.b64decode(user['skin_png'])):08x}"
+    name = user.get("skin_name") or ign or ""
+    return name if re.fullmatch(r"\w{1,16}", name, re.ASCII) else "MHF_Steve"
+
+
+def _uploaded_skin(key: str) -> Optional[bytes]:
+    for guild in bot.guilds:
+        for user in tier_data(guild.id, "users").values():
+            if user.get("skin_png") and skin_key(user, "") == key:
+                return base64.b64decode(user["skin_png"])
+    return None
+
+
+def _usable_skin(data: Optional[bytes]) -> bool:
+    try:
+        _skin_pixels(data)
+        return True
+    except Exception:
+        return False
+
+
 async def web_skin(name: str):
-    """(skin png, slim) for a website name: Mojang first, then other skin sites, then Steve. Never fails."""
+    """(skin png, slim) for a skin id: Mojang first, then ely.by (cracked launchers) and other skin sites,
+    then Steve. Never fails."""
     hit = _WEB_SKINS.get(name.lower())
     if hit and time.time() - hit[0] < (3600 if hit[3] else 300):
         return hit[1], hit[2]
-    skin, slim, real = None, False, False
-    if re.fullmatch(r"\w{1,16}", name, re.ASCII) and not name.startswith("MHF_"):
-        try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+    skin, slim = None, False
+    if name.startswith("SKIN_"):
+        data = _uploaded_skin(name)
+        if _usable_skin(data):
+            skin, slim = data, _skin_is_slim(data)
+    elif re.fullmatch(r"\w{1,16}", name, re.ASCII) and not name.startswith("MHF_"):
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+            try:
                 async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{name}") as response:
                     if response.status == 200:
-                        skin, slim = await skin_texture((await response.json())["id"])
-                for url in (f"https://mc-heads.net/skin/{name}", f"https://minotar.net/skin/{name}") if skin is None else ():
+                        data, thin = await skin_texture((await response.json())["id"])
+                        if _usable_skin(data):
+                            skin, slim = data, thin
+            except Exception as error:
+                print(f"Web skin Mojang {name}: {error!r}")
+            for url in (f"http://skinsystem.ely.by/skins/{name}.png", f"https://mc-heads.net/skin/{name}",
+                        f"https://minotar.net/skin/{name}"):
+                if skin is not None:
+                    break
+                try:  # one dead site must not stop the next one
                     async with session.get(url) as response:
                         if response.status == 200:
                             data = await response.read()
-                            if data[:8] == b"\x89PNG\r\n\x1a\n":
+                            if _usable_skin(data):
                                 skin, slim = data, _skin_is_slim(data)
-                                break
-        except Exception as error:
-            print(f"Web skin lookup {name}: {error!r}")
+                except Exception as error:
+                    print(f"Web skin {url}: {error!r}")
     real = skin is not None
     if skin is None:
         skin, slim = await default_skin(name.endswith("Alex"))
@@ -13759,7 +13841,10 @@ async def tier_web_render(request):
     pose = request.query.get("pose", "hero")
     if pose not in CARD_POSES:
         pose = "hero"
-    key = (name.lower(), pose)
+    crown = request.query.get("crown", "")
+    if crown not in CROWN_COLOURS:
+        crown = ""
+    key = (name.lower(), pose, crown)
     hit = _WEB_RENDER.get(key)
     if not (hit and time.time() - hit[0] < 1800):
         if _WEB_RENDER_LOCK is None:
@@ -13767,7 +13852,7 @@ async def tier_web_render(request):
         async with _WEB_RENDER_LOCK:  # one render at a time keeps the bot responsive
             skin, slim = await web_skin(name)
             try:
-                png = await asyncio.get_running_loop().run_in_executor(None, lambda: render_card(skin, slim, 720, pose, True))
+                png = await asyncio.get_running_loop().run_in_executor(None, lambda: render_card(skin, slim, 720, pose, True, crown))
             except Exception as error:
                 print(f"Web render {name}: {error!r}")
                 return tier_web.Response(status=500)
@@ -13844,7 +13929,7 @@ button.row:hover{transform:translateX(4px);border-color:var(--red)}.row .more{fo
 .row.r1{border-color:var(--gold);background:linear-gradient(90deg,#ffc53d26,var(--panel))}.row.r2{border-color:#b8c4d6}.row.r3{border-color:#c4742f}
 .podium{display:flex;justify-content:center;align-items:flex-end;gap:12px;margin:10px 0 6px}
 .pod{display:flex;flex-direction:column;align-items:center;gap:2px;background:var(--panel);border:2px solid var(--line);border-radius:16px;padding:10px 10px 0;color:var(--text);font:inherit;cursor:pointer;flex:1;max-width:230px;overflow:hidden;transition:transform .15s}.pod:hover{transform:translateY(-4px)}
-.pod.p1{border-color:var(--gold);padding-top:16px}.pod .crown{font-size:1.8rem;line-height:1}
+.pod.p1{border-color:var(--gold);padding-top:16px}
 .pod img.fig{height:140px;border-radius:10px;margin-top:4px;image-rendering:auto}.pod.p1 img.fig{height:170px}.pod .stand{width:calc(100% + 20px);text-align:center;background:linear-gradient(#ff3b4e55,#ff3b4e11);padding:2px;font-size:1.6rem;margin-top:6px}
 .cols{display:grid;grid-template-columns:repeat(5,minmax(170px,1fr));gap:10px;overflow-x:auto;padding-bottom:6px}.col{background:var(--panel);border:2px solid var(--line);border-radius:14px;overflow:hidden}.col h3{margin:0;padding:10px;text-align:center;font-size:1.6rem;background:#ff3b4e1f;border-bottom:2px solid var(--line)}
 .col button{display:flex;gap:8px;align-items:center;width:100%;background:none;border:0;border-bottom:1px solid #ffffff12;color:var(--text);font:inherit;padding:8px 10px;cursor:pointer;text-align:left}.col button:hover{background:#ff3b4e2a}.col button span:nth-of-type(1){flex:1;overflow:hidden;text-overflow:ellipsis}.col img.head{width:24px;height:24px;border-radius:4px}
@@ -13904,7 +13989,7 @@ const head=(p,s)=>{const i=h('img',{className:'head',alt:'',loading:'lazy',width
   i.onerror=()=>{const alt=[`https://mc-heads.net/avatar/${enc(p.skin)}/${s*2}`,`https://minotar.net/avatar/${enc(p.skin)}/${s*2}`];if(n<alt.length)i.src=alt[n++];else i.onerror=null};return i};
 const hashOf=s=>[...s].reduce((a,c)=>(a*31+c.charCodeAt(0))>>>0,7);
 const poseOf=p=>POSES[hashOf(p.name)%(POSES.length-1)][1];
-const renderUrl=(p,pose)=>`/render/${enc(p.skin)}?pose=${pose}`;
+const renderUrl=(p,pose)=>{const n=D.players.indexOf(p);return `/render/${enc(p.skin)}?pose=${pose}&v=3`+(n>=0&&n<3?'&crown='+['gold','silver','bronze'][n]:'')};
 function fig(p,pose,cls){const i=h('img',{className:'fig '+(cls||''),alt:p.name,loading:'lazy',src:renderUrl(p,pose)});let n=0;
   i.onerror=()=>{const alt=[`https://mc-heads.net/body/${enc(p.skin)}/200`,`https://minotar.net/armor/body/${enc(p.skin)}/200.png`];if(n<alt.length)i.src=alt[n++];else i.onerror=null};return i}
 const badge=t=>h('span',{className:'badge '+t},t);
@@ -13931,7 +14016,7 @@ const test=r=>{const p=D.players.find(x=>x.name.toLowerCase()===r.name.toLowerCa
 function podium(){
   const top=D.players.slice(0,3);if(!top.length)return '';
   return h('div',{className:'podium'},[1,0,2].filter(i=>top[i]).map(i=>{const p=top[i];
-    return h('button',{className:'pod p'+(i+1),onclick:()=>profile(p)},h('span',{className:'crown'},i?medal(i+1):em('crown','big')),fig(p,i===0?'victory':poseOf(p),'pod'),h('b',{},p.name),rank(p),h('span',{className:'px gold'},p.points+' pts'),h('span',{className:'stand px'},'#'+(i+1)))}));
+    return h('button',{className:'pod p'+(i+1),onclick:()=>profile(p)},fig(p,i===0?'victory':poseOf(p),'pod'),h('b',{},p.name),rank(p),h('span',{className:'px gold'},p.points+' pts'),h('span',{className:'stand px'},'#'+(i+1)))}));
 }
 function home(){
   const given=D.players.reduce((n,p)=>n+Object.keys(p.tiers).length,0),week=D.recent.filter(r=>Date.now()/1000-r.time<604800).length;
@@ -13996,7 +14081,7 @@ function profile(p){
   const show=k=>{pose=k;let n=0;img.onerror=()=>{const alt=[`https://mc-heads.net/body/${enc(p.skin)}/300`,`https://minotar.net/armor/body/${enc(p.skin)}/300.png`];if(n<alt.length)img.src=alt[n++];else img.onerror=null};img.src=renderUrl(p,k);picks.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k))};
   POSES.forEach(([n,k])=>{const b=h('button',{className:'chip',type:'button',onclick:()=>{show(k);Music.blip()}},n);b.dataset.k=k;picks.append(b)});show(pose);
   const pk=peak(p),pos=posOf(p),nextR=[...RANKS].reverse().find(r=>r[0]>p.points),cur=rankOf(p),hist=D.recent.filter(r=>r.name.toLowerCase()===p.name.toLowerCase());
-  const real=p.skin.indexOf('MHF_')!==0;
+  const real=!/^(MHF|SKIN)_/.test(p.skin);
   const tc=Object.entries(p.tiers).sort(byTier).map(([m,t])=>h('div',{className:'tcard'+(m===pk[0]?' pk':'')},icon(m),h('b',{},m),badge(t),h('span',{className:'dim'},PTS[ORDER.indexOf(t)]+' pts · #'+modePos(p,m))));
   const pct=nextR?Math.min(100,Math.round((p.points-cur[0])/(nextR[0]-cur[0])*100)):100;
   open_(true,h('div',{className:'prof'},h('div',{},stage,picks),h('div',{},h('h2',{},p.name,pos===1?em('crown'):''),rank(p),
@@ -14198,7 +14283,7 @@ HELP_PAGES = {
         ("greetset", "", "Welcome, leave and boost menu"), ("greettest", "[welcome|leave|boost]", "Send a test message"),
         ("greetoff", "[welcome|leave|boost]", "Turn a message off")]),
     "Setup": ("\u2699\uFE0F", [
-        ("linkmc", "<ign> <region>", "Link your Minecraft name"), ("settrophy", "<emoji>", "Trophy of tier results"), ("tierreset", "confirm [@user]", "Delete tier ranks (owners, whitelist)"),
+        ("linkmc", "<ign> <region>", "Link your Minecraft name"), ("setskin", "[name|reset] + png", "Pick your skin"), ("settrophy", "<emoji>", "Trophy of tier results"), ("tierreset", "confirm [@user]", "Delete tier ranks (owners, whitelist)"),
         ("tierreset wl", "add|remove|list [@user]", "Whitelist (owners)"),
         ("tierresultarrow", "<emoji>", "Arrow of tier results"),
         ("embed", "[color: #hex] msg: <text>", "Send embed"), ("announce", "<message>", "Announce"),

@@ -13155,6 +13155,146 @@ async def tier_apply(guild: discord.Guild, user_id: int, mode: str, tier: str, t
             pass
 
 
+# ---- Verification: staff approve every Minecraft link and skin change ----
+VERIFY_WAIT = 600  # seconds before a member can replace a request that is still waiting
+
+
+def is_verified(user: dict) -> bool:
+    """True when staff approved the name that is linked now."""
+    return bool(user.get("ign")) and user.get("verified") == str(user["ign"]).lower()
+
+
+def name_taken(gid: int, ign: str, user_id: int) -> bool:
+    return any(uid != str(user_id) and str(u.get("ign", "")).lower() == ign.lower()
+               for uid, u in tier_data(gid, "users").items())
+
+
+async def request_verify(guild: discord.Guild, member: discord.Member, kind: str, change: dict) -> str:
+    """Sends a link or skin change to the staff channel. Returns the private reply for the member."""
+    cfg = tier_cfg(guild.id)
+    users = tier_data(guild.id, "users")
+    user = users.get(str(member.id), {})
+    if kind == "link":
+        if not re.fullmatch(r"\w{3,16}", change["ign"], re.ASCII):
+            return "That is not a Minecraft username."
+        if name_taken(guild.id, change["ign"], member.id):
+            return "That username is already linked to another member. Ask staff for help."
+        if is_verified(user) and user["ign"].lower() == change["ign"].lower():  # same name: nothing to prove
+            users[str(member.id)].update(change, verified=change["ign"].lower(), name=member.display_name)
+            tier_save(guild.id, "users", users)
+            return "Profile saved."
+    channel = guild.get_channel(cfg.get("verify") or 0)
+    if not channel:
+        return "Verification is not set up yet. Ask an admin to run: tierconfig channel verify #staff-channel"
+    pending = tier_data(guild.id, "pending")
+    waiting = pending.get(str(member.id))
+    if waiting and time.time() - waiting["time"] < VERIFY_WAIT:
+        return f"You already have a request waiting. You can send a new one <t:{int(waiting['time']) + VERIFY_WAIT}:R>."
+    token = os.urandom(4).hex()
+    pairs = [("Member", f"<@{member.id}>")]
+    files = {}
+    if kind == "link":
+        pairs += [("Claims", f"`{change['ign']}` ({change['account']})"), ("Region", change["region"]),
+                  ("Linked now", f"`{user['ign']}`" if user.get("ign") else "nothing")]
+        note = "Approve only after they prove it is their account, for example by typing a code you give them in game."
+    else:
+        pairs.append(("Wants", f"the skin of `{change['skin_name']}`" if change.get("skin_name") else "this uploaded skin"))
+        note = "Approve only if this skin is really theirs or is fine to show on the website."
+        try:  # show staff what they are approving
+            skin = base64.b64decode(change["skin_png"]) if change.get("skin_png") else (await web_skin(change["skin_name"]))[0]
+            png = await asyncio.get_running_loop().run_in_executor(
+                None, render_card_cached, skin, _skin_is_slim(skin), "hero")
+            files = skin_file(png)
+        except Exception as error:
+            print(f"Verify preview: {error!r}")
+    embed = tier_embed("Verification request", tier_lines(*pairs) + f"\n\n{note}")
+    if files:
+        embed.set_image(url="attachment://skin.png")
+    view = panel_view(tier_button("Approve", f"tier:review:a.{member.id}.{token}", discord.ButtonStyle.success),
+                      tier_button("Reject", f"tier:review:r.{member.id}.{token}", discord.ButtonStyle.danger))
+    try:
+        await channel.send(embed=embed, view=view, allowed_mentions=NO_PINGS, **files)
+    except discord.HTTPException as error:
+        print(f"Verify request: {error!r}")
+        return "I could not post in the verification channel. Ask an admin to check my permissions."
+    pending[str(member.id)] = {"token": token, "kind": kind, "change": change, "time": time.time()}
+    tier_save(guild.id, "pending", pending)
+    return "Sent to staff. Your profile changes after they approve it."
+
+
+async def tier_review(interaction: discord.Interaction, arg: str):
+    """The Approve and Reject buttons. Only testers and admins can press them."""
+    guild, staff = interaction.guild, interaction.user
+    choice, uid, token = arg.split(".")
+    if not tier_is_staff(staff, tier_cfg(guild.id)):
+        return await say(interaction, "Only staff can do this.")
+    if int(uid) == staff.id and not staff.guild_permissions.manage_guild:
+        return await say(interaction, "You cannot approve your own request.")
+    pending = tier_data(guild.id, "pending")
+    request = pending.get(uid)
+    if not request or request["token"] != token:
+        return await say(interaction, "This request is old or was already handled.")
+    change, ok = request["change"], choice == "a"
+    member = guild.get_member(int(uid))
+    if ok:
+        users = tier_data(guild.id, "users")
+        user = users.setdefault(uid, {})
+        if request["kind"] == "link":
+            if name_taken(guild.id, change["ign"], int(uid)):
+                return await say(interaction, "That username was linked to someone else in the meantime.")
+            if str(user.get("ign", "")).lower() != change["ign"].lower():  # a new account starts with its own skin
+                user.pop("skin_name", None)
+                user.pop("skin_png", None)
+            user.update(change, verified=change["ign"].lower())
+        else:
+            user.pop("skin_name", None)
+            user.pop("skin_png", None)
+            user.update(change)
+        if member:
+            user["name"] = member.display_name
+        tier_save(guild.id, "users", users)
+    del pending[uid]
+    tier_save(guild.id, "pending", pending)
+    word = "Approved" if ok else "Rejected"
+    embed = interaction.message.embeds[0]
+    embed.description = f"{embed.description}\n\n**{word} by <@{staff.id}>**"[:4096]
+    if embed.image and interaction.message.attachments:
+        embed.set_image(url="attachment://skin.png")
+    await interaction.response.edit_message(embed=embed, view=None)
+    if member:
+        what = "Minecraft link" if request["kind"] == "link" else "skin change"
+        try:
+            await member.send(f"Your {what} in **{discord.utils.escape_markdown(guild.name)}** was {word.lower()}.")
+        except discord.HTTPException:
+            pass
+
+
+def unlink_all_once(gid: int) -> int:
+    """One-time reset: removes every Minecraft link made before staff verification. Tiers, points and region stay.
+    The removed links are kept in the setting tier_links_backup."""
+    if get_setting(gid, "links_reset_v1"):
+        return 0
+    users, removed = tier_data(gid, "users"), {}
+    for uid, user in users.items():
+        gone = {k: user.pop(k) for k in ("ign", "account", "verified", "skin_name", "skin_png") if k in user}
+        if gone:
+            removed[uid] = gone
+    if removed:
+        tier_save(gid, "links_backup", removed)
+        tier_save(gid, "users", users)
+    tier_save(gid, "pending", {})
+    set_setting(gid, "links_reset_v1", {"time": int(time.time())})
+    return len(removed)
+
+
+@bot.listen("on_ready")
+async def reset_old_links():
+    for guild in bot.guilds:
+        count = unlink_all_once(guild.id)
+        if count:
+            print(f"Unlinked {count} Minecraft accounts in {guild.name}")
+
+
 def tier_profile(member: discord.abc.User, gid: int) -> discord.Embed:
     user = tier_data(gid, "users").get(str(member.id), {})
     tiers = "\n".join(f"> {arrow()} **{m}:** {t}" for m, t in user.get("tiers", {}).items()) or "Not tested yet."
@@ -13183,17 +13323,19 @@ async def tier_action(interaction: discord.Interaction, action: str, arg: str):
     cfg = tier_cfg(guild.id)
     values = (interaction.data or {}).get("values") or [""]
 
+    if action == "review":
+        return await tier_review(interaction, arg)
+
     if action == "verify":
         old = tier_data(guild.id, "users").get(str(member.id), {})
 
         async def submit(i, v):
-            region = v["region"].upper()
-            if region not in cfg["regions"]:
+            v["region"] = v["region"].upper()
+            if v["region"] not in cfg["regions"]:
                 return await say(i, f"Region must be one of: {', '.join(cfg['regions'])}")
-            users = tier_data(guild.id, "users")
-            users.setdefault(str(member.id), {}).update(v, region=region)
-            tier_save(guild.id, "users", users)
-            await say(i, "Profile saved. Now pick a mode in Enter Waitlist.")
+            v["account"] = "cracked" if "crack" in v["account"].lower() else "premium"
+            await i.response.defer(ephemeral=True, thinking=True)
+            await say(i, await request_verify(guild, member, "link", v))
         return await interaction.response.send_modal(FormModal("Verify Profile", [
             ("ign", "Minecraft username", {"default": old.get("ign"), "max_length": 16}),
             ("region", f"Region ({', '.join(cfg['regions'])})"[:45], {"default": old.get("region"), "max_length": 8}),
@@ -13639,14 +13781,12 @@ async def linkmc(ctx: commands.Context, ign: str, region: str, account: str = "p
     ign = ign.removeprefix("ign:")
     region = region.removeprefix("region:").upper()
     account = account.removeprefix("account:").lower()
-    cfg, users = tier_cfg(ctx.guild.id), tier_data(ctx.guild.id, "users")
+    cfg = tier_cfg(ctx.guild.id)
     if not re.fullmatch(r"\w{3,16}", ign, re.ASCII) or region not in cfg["regions"] or account not in ("premium", "cracked"):
         return await ctx.send(st(f"Use a real username, a region ({', '.join(cfg['regions'])}) and premium or cracked."), ephemeral=True)
-    if any(uid != str(ctx.author.id) and str(u.get("ign", "")).lower() == ign.lower() for uid, u in users.items()):
-        return await ctx.send(st("That username is already linked to another member. Ask staff for help."), ephemeral=True)
-    users.setdefault(str(ctx.author.id), {}).update(ign=ign, region=region, account=account, name=ctx.author.display_name)
-    tier_save(ctx.guild.id, "users", users)
-    await ctx.send(st(f"Linked Minecraft account `{ign}`."), ephemeral=True)
+    await ctx.defer(ephemeral=True)
+    text = await request_verify(ctx.guild, ctx.author, "link", {"ign": ign, "region": region, "account": account})
+    await ctx.send(st(text), ephemeral=True)
 
 
 @bot.hybrid_command(name="setskin", description="Choose the skin the website and cards show for you")
@@ -13655,27 +13795,25 @@ async def linkmc(ctx: commands.Context, ign: str, region: str, account: str = "p
 @app_commands.describe(source="A Minecraft username to copy the skin of, or reset", image="Or upload your skin png (64x64)")
 async def setskin(ctx: commands.Context, source: str = "", image: Optional[discord.Attachment] = None):
     users = tier_data(ctx.guild.id, "users")
-    user = users.setdefault(str(ctx.author.id), {})
+    user = users.get(str(ctx.author.id), {})
+    if not is_verified(user):
+        return await ctx.send(st("Verify your Minecraft account first with /linkmc."), ephemeral=True)
+    await ctx.defer(ephemeral=True)
     if image:
         data = await image.read() if image.size <= 100_000 else None
         if not _usable_skin(data):
             return await ctx.send(st("That is not a skin file. Upload the 64x64 png of your skin."), ephemeral=True)
-        user["skin_png"] = base64.b64encode(data).decode()
-        user.pop("skin_name", None)
-        done = "Your uploaded skin is saved."
-    elif source.lower() == "reset":
+        change = {"skin_png": base64.b64encode(data).decode()}
+    elif source.lower() == "reset":  # back to the verified name, so no approval needed
         user.pop("skin_png", None)
         user.pop("skin_name", None)
-        done = "Your skin now follows your linked Minecraft name."
+        tier_save(ctx.guild.id, "users", users)
+        return await ctx.send(st("Your skin now follows your verified Minecraft name."), ephemeral=True)
     elif re.fullmatch(r"\w{3,16}", source, re.ASCII):
-        user["skin_name"] = source
-        user.pop("skin_png", None)
-        done = f"Your skin is now copied from `{source}`."
+        change = {"skin_name": source}
     else:
         return await ctx.send(st("Give a username, attach a skin png, or use reset."), ephemeral=True)
-    user.setdefault("name", ctx.author.display_name)
-    tier_save(ctx.guild.id, "users", users)
-    await ctx.send(st(done + " Refresh the website to see it."), ephemeral=True)
+    await ctx.send(st(await request_verify(ctx.guild, ctx.author, "skin", change)), ephemeral=True)
 
 
 # ---------------- Tier website ----------------
@@ -13747,6 +13885,8 @@ def _fallback_skin() -> bytes:
 
 def skin_key(user: dict, ign: str) -> str:
     """Public id of the skin to show: an uploaded one, else the name picked with /setskin, else the linked name."""
+    if not is_verified(user):
+        user = {}  # skin choices only count for a verified account
     if user.get("skin_png"):
         return f"SKIN_{zlib.crc32(base64.b64decode(user['skin_png'])):08x}"
     name = user.get("skin_name") or ign or ""
@@ -14904,7 +15044,7 @@ def tier_change(gid: int, **values):
 @commands.has_guild_permissions(manage_guild=True)
 async def tierconfig(ctx: commands.Context):
     p = current_prefix(ctx.guild)
-    lines = ["waitlists", "channel <panel|results|logs|testers> #channel", "category <test|high|wait> <name or ID>", "tester @role",
+    lines = ["waitlists", "channel <panel|results|logs|testers|verify> #channel", "unlink @user", "category <test|high|wait> <name or ID>", "tester @role",
              "modes Sword, Axe, Mace", "regions AS, EU, NA", "high HT3", "cooldown 7", "title <text>", "text <message>",
              "footer <text on result cards>", "role HT4 @role Spear Mace", "post"]
     await ctx.send(embed=tier_embed("Tier Setup Commands", "\n".join(f"> {arrow()} `{p}tierconfig {x}`" for x in lines)))
@@ -14917,8 +15057,8 @@ async def tier_done(ctx, **values):
 
 @tierconfig.command(name="channel")
 async def tc_channel(ctx, kind: str, channel: discord.TextChannel):
-    if kind.lower() not in ("panel", "results", "logs", "testers"):
-        return await ctx.send(st("Choose panel, results, logs or testers."))
+    if kind.lower() not in ("panel", "results", "logs", "testers", "verify"):
+        return await ctx.send(st("Choose panel, results, logs, testers or verify."))
     await tier_done(ctx, **{"tester_panel" if kind.lower() == "testers" else kind.lower(): channel.id})
 
 
@@ -14995,6 +15135,16 @@ async def tc_waitlists(ctx):
     await ctx.send(st(f"{done} waitlists are ready."))
 
 
+@tierconfig.command(name="unlink")
+async def tc_unlink(ctx, member: discord.Member):
+    users = tier_data(ctx.guild.id, "users")
+    user = users.get(str(member.id), {})
+    for key in ("ign", "account", "verified", "skin_name", "skin_png"):
+        user.pop(key, None)
+    tier_save(ctx.guild.id, "users", users)
+    await ctx.send(st(f"Removed the Minecraft link of {member.display_name}."))
+
+
 @tierconfig.command(name="post")
 async def tc_post(ctx):
     cfg = tier_cfg(ctx.guild.id)
@@ -15004,6 +15154,12 @@ async def tc_post(ctx):
     embed, view = tier_panel(cfg)
     await channel.send(embed=embed, view=view)
     await ctx.send(st(f"Panel posted in {channel.mention}."))
+
+
+# A group's own checks do not run for its subcommands, so every subcommand needs them too.
+for _command in tierconfig.commands:
+    _command.add_check(commands.guild_only().predicate)
+    _command.add_check(commands.has_guild_permissions(manage_guild=True).predicate)
 
 
 HELP_PAGES["Tier Testing"] = ("", [

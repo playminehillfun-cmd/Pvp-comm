@@ -1624,7 +1624,7 @@ SLASH_GROUPS = {
     "game": ("Games", "rps tictactoe trivia hangman guess blackjack slots gamble highlow dice mathrace"),
     "info": ("Server and member information", "si mc userinfo avatar servericon roleinfo invites invited"),
     "tool": ("Handy tools", "afk calc timestamp firstmessage channelinfo botinfo noprefix noprefixbanned "
-                            "feedback report suggest"),
+                            "feedback report suggest setskin"),
     "music": ("Music controls (use /play to add songs)", "skip pause resume stop volume queue nowplaying panel"),
     "tickets": ("Ticket commands", "ticketsetup ticketadd ticketremove ticketblacklist ticketunblacklist "
                                    "ticketblacklisted ticketclaim ticketunclaim tosset tos ratingset"),

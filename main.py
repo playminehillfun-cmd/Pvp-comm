@@ -12844,7 +12844,7 @@ def _card_logo(rows, size: int):
                 row[j + c] = int(round(colour * alpha + row[j + c] * (1 - alpha)))
 
 
-def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose: str = "hero") -> bytes:
+def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose: str = "hero", crop: bool = False) -> bytes:
     """The skin as a square red card in a pose of CARD_POSES, with a floor shadow and no logo. Returns a PNG."""
     pose_map = CARD_POSES.get(pose) or CARD_POSES["hero"]
     tex = _skin_pixels(skin_png)
@@ -12960,6 +12960,9 @@ def render_card(skin_png: bytes, slim: bool = False, size: int = CARD_SIZE, pose
                         bl / n * cover + back[2] * (1 - cover))
             row[j], row[j + 1], row[j + 2] = int(back[0] + 0.5), int(back[1] + 0.5), int(back[2] + 0.5)
     _card_logo(rows, size)
+    if crop:  # website: only the window around the figure
+        rows = [row[cx0 * 3:cx1 * 3] for row in rows[cy0:cy1]]
+        return png_encode_rgb(cx1 - cx0, cy1 - cy0, b"".join(b"\x00" + bytes(row) for row in rows))
     return png_encode_rgb(size, size, b"".join(b"\x00" + bytes(row) for row in rows))
 
 
@@ -13674,6 +13677,47 @@ async def tier_web_icon(request):
                              headers={"Cache-Control": "max-age=86400"})
 
 
+_WEB_RENDER: dict = {}  # (name, pose) -> (time, png)
+_WEB_RENDER_LOCK = None
+
+
+async def tier_web_render(request):
+    """The bot's own red skin render for the website: /render/<name>?pose=wave (MHF_Steve and unknown names give Steve)."""
+    global _WEB_RENDER_LOCK
+    name = request.match_info["name"]
+    pose = request.query.get("pose", "hero")
+    if pose not in CARD_POSES:
+        pose = "hero"
+    key = (name.lower(), pose)
+    hit = _WEB_RENDER.get(key)
+    if not (hit and time.time() - hit[0] < 1800):
+        if _WEB_RENDER_LOCK is None:
+            _WEB_RENDER_LOCK = asyncio.Lock()
+        async with _WEB_RENDER_LOCK:  # one render at a time keeps the bot responsive
+            skin, slim = None, False
+            if re.fullmatch(r"\w{1,16}", name, re.ASCII) and not name.startswith("MHF_"):
+                try:
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+                        async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{name}") as response:
+                            if response.status == 200:
+                                skin, slim = await skin_texture((await response.json())["id"])
+                except Exception as error:
+                    print(f"Web skin lookup {name}: {error!r}")
+            if skin is None:
+                skin, slim = await default_skin(name.endswith("Alex"))
+            if skin is None:
+                return tier_web.Response(status=404)
+            try:
+                png = await asyncio.get_running_loop().run_in_executor(None, lambda: render_card(skin, slim, 720, pose, True))
+            except Exception as error:
+                print(f"Web render {name}: {error!r}")
+                return tier_web.Response(status=500)
+        if len(_WEB_RENDER) >= 150:
+            _WEB_RENDER.pop(next(iter(_WEB_RENDER)))
+        _WEB_RENDER[key] = hit = (time.time(), png)
+    return tier_web.Response(body=hit[1], content_type="image/png", headers={"Cache-Control": "max-age=1800"})
+
+
 async def start_tier_web():
     port = os.getenv("WEB_PORT") or os.getenv("PORT") or os.getenv("SERVER_PORT") or "8080"
     try:
@@ -13681,6 +13725,7 @@ async def start_tier_web():
         app.router.add_get("/", tier_web_page)
         app.router.add_get("/api/tiers", tier_web_api)
         app.router.add_get("/icon/{slug}", tier_web_icon)
+        app.router.add_get("/render/{name}", tier_web_render)
         runner = tier_web.AppRunner(app, access_log=None)
         await runner.setup()
         await tier_web.TCPSite(runner, "0.0.0.0", int(port)).start()
@@ -13692,129 +13737,213 @@ async def start_tier_web():
 TIER_WEB_HTML = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>[1.21+] Minecraft PvP Community</title>
+<meta name="theme-color" content="#140609">
 <link href="https://fonts.googleapis.com/css2?family=Jersey+10&family=Nunito:wght@600;800&display=swap" rel="stylesheet">
 <style>
-:root{color-scheme:dark;--bg:#140609;--panel:#2a0e14d9;--line:#5e1c28;--text:#fff4f2;--dim:#d0a9ad;--red:#ff3b4e;--ember:#ff7a59;--gold:#ffc53d;--ink:#2a0710}
+:root{color-scheme:dark;--bg:#140609;--panel:#2a0e14d9;--panel2:#1c080d;--line:#5e1c28;--text:#fff4f2;--dim:#d0a9ad;--red:#ff3b4e;--ember:#ff7a59;--gold:#ffc53d;--ink:#2a0710}
 *{box-sizing:border-box}
-body{margin:0;color:var(--text);font:600 15px/1.55 Nunito,system-ui,sans-serif;background:radial-gradient(900px 520px at 80% -8%,#ff3b4e33,transparent),radial-gradient(700px 500px at 0% 35%,#a1122a2e,transparent),linear-gradient(#140609,#1d0a0f 60%,#2a0d14);background-attachment:fixed;min-height:100vh}
+body{margin:0;color:var(--text);font:600 15px/1.55 Nunito,system-ui,sans-serif;background:radial-gradient(900px 520px at 80% -8%,#ff3b4e33,transparent),radial-gradient(700px 500px at 0% 35%,#a1122a2e,transparent),linear-gradient(#140609,#1d0a10) fixed;min-height:100vh}
 a{color:inherit;text-decoration:none}
 #sky{position:fixed;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none}
 :focus-visible{outline:3px solid var(--gold);outline-offset:2px}
 .px,h1,h2,h3{font-family:'Jersey 10',Nunito,system-ui,sans-serif;font-weight:400;letter-spacing:.5px}
-header{position:sticky;top:0;z-index:5;background:#140609e8;backdrop-filter:blur(8px);border-bottom:3px solid var(--red);display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;padding:10px max(16px,calc(50% - 560px))}
-header .px{font-size:1.5rem;display:flex;gap:8px;align-items:center}header img{width:34px;height:34px;border-radius:8px;border:2px solid var(--red)}
+img{image-rendering:pixelated}
+.emo{width:1.25em;height:1.25em;vertical-align:-.25em;image-rendering:auto;display:inline-block}
+header{position:sticky;top:0;z-index:5;background:#140609ee;backdrop-filter:blur(8px);border-bottom:3px solid var(--red);display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;padding:10px max(16px,calc(50% - 560px))}
+header .brand{font-size:1.5rem;display:flex;gap:8px;align-items:center}header .brand img{width:34px;height:34px;border-radius:8px;border:2px solid var(--red)}
 nav{display:flex;gap:6px;font-weight:800;flex-wrap:wrap}nav a{padding:6px 14px;border-radius:10px;color:var(--dim);transition:.15s}nav a:hover{color:var(--text);background:#ffffff14}nav a.on{background:var(--red);color:#fff}
-input,select{font:inherit;background:#12050a;color:var(--text);border:2px solid var(--line);border-radius:10px;padding:8px 14px}input:focus,select:focus{border-color:var(--red);outline:0}header input{margin-left:auto}
+.searchbox{margin-left:auto;position:relative;width:min(280px,100%)}
+input,select{font:inherit;background:#12050a;color:var(--text);border:2px solid var(--line);border-radius:10px;padding:8px 14px}input:focus,select:focus{border-color:var(--red);outline:0}
+.searchbox input{width:100%}
+#sugg{position:absolute;left:0;right:0;top:calc(100% + 6px);background:var(--panel2);border:2px solid var(--red);border-radius:12px;overflow:hidden;display:none;box-shadow:0 10px 0 #000a;z-index:8}
+#sugg button{display:flex;gap:10px;align-items:center;width:100%;background:none;border:0;color:var(--text);font:inherit;padding:8px 12px;cursor:pointer;text-align:left}#sugg button:hover,#sugg button.on{background:#ff3b4e33}#sugg .dim{margin-left:auto}
 main{max-width:1152px;margin:auto;padding:16px}
 h1{font-size:clamp(3rem,9vw,5.4rem);line-height:.95;margin:28px 0 14px;text-shadow:0 4px 0 #0007}
 h1 .g{background:linear-gradient(90deg,var(--red),var(--ember),var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent;text-shadow:none}
 h2{font-size:2rem;margin:40px 0 14px;display:flex;align-items:center;gap:10px}h2:before{content:"";width:8px;height:26px;background:var(--red);border-radius:3px}
-.dim{color:var(--dim)}.gold{color:var(--gold)}
-.btn{display:inline-block;font:800 1rem Nunito,system-ui;background:#3d121b;color:var(--text);border:2px solid var(--line);border-radius:10px;padding:9px 18px;margin:0 8px 10px 0;cursor:pointer;box-shadow:0 4px 0 #0a0203;transition:transform .1s,box-shadow .1s}
-.btn:hover{transform:translateY(-2px);box-shadow:0 6px 0 #0a0203;border-color:var(--red)}.btn:active{transform:translateY(3px);box-shadow:0 1px 0 #0a0203}
+h3{margin:.4em 0}
+.dim{color:var(--dim)}.gold{color:var(--gold)}.num{min-width:2.2em;text-align:center}
+.btn{display:inline-flex;gap:8px;align-items:center;font:800 .95rem Nunito,system-ui;background:#3d121b;color:var(--text);border:2px solid var(--line);border-radius:12px;padding:9px 18px;margin:0 8px 8px 0;cursor:pointer;box-shadow:0 4px 0 #0007;transition:transform .12s}
+.btn:hover{transform:translateY(-2px);border-color:var(--red)}.btn:active{transform:translateY(2px);box-shadow:0 1px 0 #0007}
 .btn.go{background:var(--red);border-color:var(--red);color:#fff}.btn.on{background:var(--ember);border-color:var(--ember);color:var(--ink)}
-img{image-rendering:pixelated}img.fig{image-rendering:auto;max-width:100%;object-fit:contain;filter:drop-shadow(0 12px 14px #000a)}
-.fig.big{height:380px}.fig.mid{height:230px}.fig.pod{height:190px}
-.modes{display:flex;gap:8px;overflow-x:auto;padding:2px 2px 10px;margin-bottom:10px}.modes .btn{margin:0 0 4px;display:flex;gap:8px;align-items:center;white-space:nowrap}.modes img,.mode img{width:24px;height:24px}
-.hero{display:grid;grid-template-columns:1.25fr 1fr;gap:20px;align-items:center}
-.stagehero{position:relative;text-align:center;cursor:pointer;min-height:420px;display:flex;align-items:flex-end;justify-content:center;-webkit-tap-highlight-color:transparent}
-.glow{position:absolute;left:50%;bottom:30px;width:340px;height:340px;max-width:90%;transform:translateX(-50%);border-radius:50%;background:radial-gradient(circle,#ff3b4e66,#ff3b4e00 70%);animation:pulse 3s ease-in-out infinite}
-@keyframes pulse{50%{transform:translateX(-50%) scale(1.12);opacity:.7}}
-.stagehero .fig{position:relative;animation:sway 4s ease-in-out infinite}@keyframes sway{50%{transform:translateY(-8px)}}
-.say{position:absolute;left:50%;bottom:-6px;transform:translateX(-50%);background:var(--red);color:#fff;border-radius:999px;padding:4px 16px;font-weight:800;white-space:nowrap;box-shadow:0 4px 0 #0007;z-index:1}
+.hero{padding:20px 0 6px;max-width:760px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
-.box{background:var(--panel);border:2px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 5px 0 #0a020388}.box b{display:block;font-size:2rem}
-.box.s0{border-color:var(--red)}.box.s1{border-color:var(--ember)}.box.s2{border-color:var(--gold)}
-.mode{flex-direction:row;gap:10px;display:flex;align-items:center;transition:transform .15s}.mode:hover{transform:translateY(-3px);border-color:var(--red)}
-.podium{display:flex;justify-content:center;align-items:flex-end;gap:10px;margin:10px 0 6px}
-.pod{display:flex;flex-direction:column;align-items:center;background:none;border:0;color:var(--text);font:inherit;cursor:pointer;flex:1;max-width:240px}
-.pod .crown{font-size:1.8rem;animation:sway 2.6s ease-in-out infinite}
-.pod .stand{width:100%;border-radius:14px 14px 0 0;display:flex;flex-direction:column;align-items:center;padding-top:8px;border:2px solid var(--line);border-bottom:0}
-.pod.p1 .stand{height:110px;background:linear-gradient(#ffc53d66,#2a0e14)}.pod.p2 .stand{height:80px;background:linear-gradient(#d8dcec44,#2a0e14)}.pod.p3 .stand{height:60px;background:linear-gradient(#ff8c4a44,#2a0e14)}
-.pod:hover .fig{transform:scale(1.05);transition:.15s}
-.row{display:flex;flex-wrap:wrap;gap:10px 14px;align-items:center;width:100%;text-align:left;background:var(--panel);border:2px solid var(--line);border-radius:14px;padding:10px 16px;margin-bottom:10px;color:var(--text);font:inherit;cursor:pointer;box-shadow:0 4px 0 #0a020388;transition:transform .12s,border-color .12s}
-button.row:hover{border-color:var(--red);transform:translateY(-2px)}
-.row.r1{border-color:var(--gold)}.row.r2{border-color:#d8dcec}.row.r3{border-color:#ff8c4a}
-.num{min-width:34px;font-size:1.5rem}.who{display:flex;flex-direction:column;min-width:150px}.who b{font-size:1.05rem}.tags{display:flex;flex-wrap:wrap;gap:8px;flex:1}.tag{display:inline-flex;flex-direction:column;align-items:center;gap:2px}.tag img{width:26px;height:26px}
-.row .gold{font-size:1.5rem}
+.box{background:var(--panel);border:2px solid var(--line);border-radius:14px;padding:14px 16px;box-shadow:0 5px 0 #0a020388}.box>b{display:block;font-size:2rem}
+.box.s0{border-color:var(--red)}.box.s1{border-color:var(--ember)}.box.s2{border-color:var(--gold)}.box.s3{border-color:#b88cff}
+.mode{display:flex;flex-direction:row;gap:10px;align-items:center;transition:transform .15s;cursor:pointer}.mode:hover{transform:translateY(-3px);border-color:var(--red)}.mode img{width:26px;height:26px}
+.modes{display:flex;gap:8px;overflow-x:auto;padding:2px 2px 10px;margin-bottom:6px}.modes .btn{margin:0 0 4px;white-space:nowrap}.modes img{width:22px;height:22px}
+.filters{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}
 .chip{font:800 .85rem Nunito,system-ui;background:#3d121b;color:var(--text);border:2px solid var(--line);border-radius:999px;padding:3px 12px;cursor:pointer}.chip.on,.chip:hover{background:var(--red);border-color:var(--red)}
 .reg{font:800 .75rem Nunito;border:1px solid var(--ember);color:var(--ember);border-radius:6px;padding:0 6px}
 .badge{font-size:.75rem;font-weight:800;border-radius:6px;padding:0 8px;color:#fff}
 .HT1{background:#d9a417}.LT1{background:#b58a22}.HT2{background:#8a9ab3}.LT2{background:#6e7a8f}.HT3{background:#c4742f}.LT3{background:#9d5b2a}.HT4{background:#4a6ca3}.LT4{background:#3d5886}.HT5{background:#5b6275}.LT5{background:#474d5d}
-.cols{display:grid;grid-template-columns:repeat(5,minmax(160px,1fr));gap:10px;overflow-x:auto;padding-bottom:6px}.col{background:var(--panel);border:2px solid var(--line);border-radius:14px;overflow:hidden}.col h3{margin:0;padding:10px;text-align:center;font-size:1.6rem;background:#ff3b4e1f;border-bottom:2px solid var(--line)}
-.col button{display:flex;gap:8px;align-items:center;width:100%;background:none;border:0;border-bottom:1px solid #ffffff12;color:var(--text);font:inherit;padding:8px 10px;cursor:pointer;text-align:left}.col button:hover{background:#ff3b4e2a}.col button span:nth-of-type(1){flex:1;overflow:hidden;text-overflow:ellipsis}
-.filters{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 14px}
-dialog{background:linear-gradient(#3a1119,#210a10);color:var(--text);border:3px solid var(--red);border-radius:18px;width:min(420px,94vw);text-align:center;box-shadow:0 10px 0 #000a;animation:pop .22s}dialog.wide{width:min(820px,95vw);text-align:left}dialog::backdrop{background:#0a0204d9}
+.tags{display:flex;gap:6px;flex-wrap:wrap}.tag{display:inline-flex;gap:4px;align-items:center;background:#12050a;border:1px solid var(--line);border-radius:8px;padding:1px 6px 1px 3px}.tag img{width:20px;height:20px}
+.row{display:flex;gap:12px;align-items:center;width:100%;background:var(--panel);border:2px solid var(--line);border-radius:12px;padding:8px 14px;margin-bottom:8px;color:var(--text);font:inherit;text-align:left;cursor:pointer;transition:transform .12s,border-color .12s}
+button.row:hover{transform:translateX(4px);border-color:var(--red)}.row .who{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.2}.row .who b{overflow:hidden;text-overflow:ellipsis}.row>img.head{width:36px;height:36px;border-radius:6px}
+.row.r1{border-color:var(--gold);background:linear-gradient(90deg,#ffc53d26,var(--panel))}.row.r2{border-color:#b8c4d6}.row.r3{border-color:#c4742f}
+.podium{display:flex;justify-content:center;align-items:flex-end;gap:12px;margin:10px 0 6px}
+.pod{display:flex;flex-direction:column;align-items:center;gap:2px;background:var(--panel);border:2px solid var(--line);border-radius:16px;padding:10px 10px 0;color:var(--text);font:inherit;cursor:pointer;flex:1;max-width:230px;overflow:hidden;transition:transform .15s}.pod:hover{transform:translateY(-4px)}
+.pod.p1{border-color:var(--gold);padding-top:16px}.pod .crown{font-size:1.8rem;line-height:1}
+.pod img.fig{height:140px;border-radius:10px;margin-top:4px;image-rendering:auto}.pod.p1 img.fig{height:170px}.pod .stand{width:calc(100% + 20px);text-align:center;background:linear-gradient(#ff3b4e55,#ff3b4e11);padding:2px;font-size:1.6rem;margin-top:6px}
+.cols{display:grid;grid-template-columns:repeat(5,minmax(170px,1fr));gap:10px;overflow-x:auto;padding-bottom:6px}.col{background:var(--panel);border:2px solid var(--line);border-radius:14px;overflow:hidden}.col h3{margin:0;padding:10px;text-align:center;font-size:1.6rem;background:#ff3b4e1f;border-bottom:2px solid var(--line)}
+.col button{display:flex;gap:8px;align-items:center;width:100%;background:none;border:0;border-bottom:1px solid #ffffff12;color:var(--text);font:inherit;padding:8px 10px;cursor:pointer;text-align:left}.col button:hover{background:#ff3b4e2a}.col button span:nth-of-type(1){flex:1;overflow:hidden;text-overflow:ellipsis}.col img.head{width:24px;height:24px;border-radius:4px}
+dialog{background:linear-gradient(#3a1119,#210a10);color:var(--text);border:3px solid var(--red);border-radius:18px;width:min(420px,94vw);text-align:center;box-shadow:0 10px 0 #000a;animation:pop .22s;max-height:92vh;overflow:auto}dialog.wide{width:min(860px,95vw);text-align:left}dialog::backdrop{background:#0a0204d9}
 @keyframes pop{from{transform:scale(.9);opacity:0}}
 dialog input,dialog select{width:100%;margin:4px 0}code{display:block;background:#0e0307;border-radius:10px;padding:10px;margin:10px 0;overflow-wrap:anywhere;color:var(--gold)}
-.prof{display:grid;grid-template-columns:260px 1fr;gap:18px}.stage{text-align:center;min-height:380px;display:flex;align-items:flex-end;justify-content:center;background:radial-gradient(circle at 50% 70%,#ff3b4e40,transparent 65%);border-radius:14px}.poses{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px;justify-content:center}
+.prof{display:grid;grid-template-columns:260px 1fr;gap:18px}.stage{text-align:center;border-radius:14px;overflow:hidden;border:2px solid var(--line);background:#12050a;aspect-ratio:54/47}.stage img{width:100%;height:100%;object-fit:cover;image-rendering:auto;display:block}
+.poses{display:flex;flex-wrap:wrap;gap:5px;margin-top:10px;justify-content:center}
 .stats{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0}.stats .box{padding:8px 10px;text-align:center}.stats .box b{font-size:1.4rem}.stats small{color:var(--dim)}
-.tcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:8px;margin:8px 0 12px}.tcard{background:#12050a;border:2px solid var(--line);border-radius:12px;padding:8px;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:.85rem}.tcard img{width:30px;height:30px}.tcard.pk{border-color:var(--gold)}
-.hist{max-height:120px;overflow:auto;font-size:.85rem;color:var(--dim)}
-.cmpgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}.cmp{text-align:center}.vs{display:grid;grid-template-columns:1fr auto 1fr;gap:10px;align-items:center;background:var(--panel);border:2px solid var(--line);border-radius:12px;padding:8px 14px;margin-bottom:8px;text-align:center}.vs .win{outline:2px solid var(--gold);border-radius:6px}.vs .m{display:flex;gap:6px;align-items:center}.vs .m img{width:24px;height:24px}
+.bar{height:10px;background:#12050a;border:2px solid var(--line);border-radius:99px;overflow:hidden}.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--red),var(--gold));border-radius:99px}
+.tcards{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:8px;margin:8px 0 12px}.tcard{background:#12050a;border:2px solid var(--line);border-radius:12px;padding:8px;display:flex;flex-direction:column;align-items:center;gap:4px;font-size:.85rem;text-align:center}.tcard img{width:30px;height:30px}.tcard.pk{border-color:var(--gold)}
+.hist{max-height:130px;overflow:auto;font-size:.85rem;color:var(--dim)}
+.cmpgrid{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:14px}.cmp{text-align:center}.cmp img.fig{width:100%;max-width:230px;aspect-ratio:54/47;border-radius:12px;image-rendering:auto;margin:0 auto 6px;display:block}
+.vs{display:grid;grid-template-columns:1fr auto 1fr;gap:10px;align-items:center;background:var(--panel);border:2px solid var(--line);border-radius:12px;padding:8px 14px;margin-bottom:8px;text-align:center}.vs .win{outline:2px solid var(--gold);border-radius:6px;padding:2px 0}.vs .m{display:flex;gap:6px;align-items:center}.vs .m img{width:22px;height:22px}
+.step{position:relative}.step .n{position:absolute;right:12px;top:6px;font-size:3rem;opacity:.14;line-height:1}
+.skel{height:56px;border-radius:12px;margin-bottom:8px;background:linear-gradient(90deg,#2a0e14,#3d1520,#2a0e14);background-size:200% 100%;animation:sh 1.2s linear infinite}@keyframes sh{to{background-position:-200% 0}}
 footer{border-top:3px solid var(--red);margin-top:56px;padding:28px 16px 90px;text-align:center;color:var(--dim)}
 #mus{position:fixed;right:16px;bottom:16px;z-index:9;display:flex;align-items:center;gap:8px;background:#140609f2;border:2px solid var(--red);border-radius:999px;padding:6px 8px 6px 6px;box-shadow:0 5px 0 #000a}
-#mus button{width:44px;height:44px;border-radius:50%;border:0;background:var(--red);color:#fff;font-size:1.4rem;cursor:pointer}
+#mus button{width:44px;height:44px;border-radius:50%;border:0;background:var(--red);color:#fff;font-size:1.4rem;cursor:pointer;display:grid;place-items:center}#mus button .emo{width:26px;height:26px}
 #mus.playing button{animation:bump .6s ease-in-out infinite alternate}@keyframes bump{to{transform:scale(1.12) rotate(8deg)}}
 #mus input{width:80px;padding:0;accent-color:var(--red);display:none}#mus.playing input{display:block}
+#toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,30px);background:var(--red);color:#fff;border-radius:999px;padding:8px 20px;font-weight:800;opacity:0;pointer-events:none;transition:.25s;z-index:30}#toast.show{opacity:1;transform:translate(-50%,0)}
 .spark,.fly{position:fixed;pointer-events:none;z-index:20;user-select:none}
 .spark{animation:fade .7s forwards}@keyframes fade{to{opacity:0;transform:translateY(-14px) scale(.2)}}
 .fly{animation:fly 1.1s ease-out forwards}@keyframes fly{to{transform:translate(var(--dx),var(--dy)) rotate(var(--r));opacity:0}}
-#toast{position:fixed;left:50%;bottom:90px;transform:translate(-50%,20px);background:var(--red);color:#fff;font-weight:800;padding:8px 18px;border-radius:999px;opacity:0;transition:.25s;z-index:30;pointer-events:none}#toast.show{opacity:1;transform:translate(-50%,0)}
-@media(max-width:760px){.hero,.prof{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}header input{margin-left:0;width:100%}.fig.big{height:320px}.stagehero{min-height:360px}}
+@media(max-width:760px){.prof{grid-template-columns:1fr}.stage{max-width:260px;margin:auto}.stats{grid-template-columns:1fr 1fr}.searchbox{margin-left:0;width:100%}.podium{gap:6px}.pod img.fig{height:100px}.pod.p1 img.fig{height:120px}.row .tags{display:none}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
 </style></head><body>
 <canvas id="sky"></canvas>
-<header><a class="px" href="#home"><img id="icon" alt="" hidden>[1.21+] Minecraft PvP Community</a>
-<nav><a href="#home">Home</a><a href="#leaderboard">Rankings</a><a href="#compare">Compare</a><a href="#matches">Matches</a><a href="https://discord.gg/etWY7H37j" target="_blank" rel="noopener">Discord</a></nav>
-<input id="find" placeholder="Search players ( / )" aria-label="Search players"></header>
-<main id="page"><p>Loading…</p></main>
+<header><a class="px brand" href="#home"><img id="icon" alt="" hidden>[1.21+] Minecraft PvP Community</a>
+<nav id="nav"><a href="#home">Home</a><a href="#leaderboard">Rankings</a><a href="#compare">Compare</a><a href="#matches">Matches</a><a href="#info">Tiers</a><a href="https://discord.gg/etWY7H37j" target="_blank" rel="noopener">Discord</a></nav>
+<div class="searchbox"><input id="find" placeholder="Search players ( / )" aria-label="Search players" autocomplete="off"><div id="sugg"></div></div></header>
+<main id="page"><div class="skel"></div><div class="skel"></div><div class="skel"></div></main>
 <footer>[1.21+] Minecraft PvP Community, <a href="https://discord.gg/etWY7H37j">.gg/pvpcomm</a><br>Good luck on your next test!<br><small>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</small></footer>
-<div id="mus"><button id="musbtn" aria-label="Turn music on" title="Music on / off">🎵</button><input id="vol" type="range" min="0" max="100" value="60" aria-label="Music volume"></div>
+<div id="mus"><button id="musbtn" aria-label="Turn music on" title="Music on / off"></button><input id="vol" type="range" min="0" max="100" value="60" aria-label="Music volume"></div>
 <div id="toast" role="status"></div>
 <dialog id="card"></dialog>
 <script>
 let D,mode='',region='',limit=50,cmp=['',''],opened=false;
 const INVITE='https://discord.gg/etWY7H37j',ORDER=['HT1','LT1','HT2','LT2','HT3','LT3','HT4','LT4','HT5','LT5'],PTS=[60,45,30,20,10,6,4,3,2,1];
 const RANKS=[[450,'Combat Grandmaster','#ff6fa5'],[200,'Combat Master','#ffca4f'],[100,'Combat Ace','#b88cff'],[50,'Combat Specialist','#5fa8ff'],[10,'Combat Cadet','#43d98a'],[0,'Novice','#c4d6cb']];
-const POSES=[['Relaxed','relaxing'],['Crossed','crossed'],['Cheer','cheering'],['Lunge','lunging'],['Point','pointing'],['Walk','walking'],['Sneak','crouching'],['March','marching'],['Archer','archer'],['Kick','kicking']];
+const POSES=[['Hero','hero'],['Relaxed','relaxed'],['Wave','wave'],['Point','point'],['Flex','flex'],['Victory','victory'],['Stride','stride'],['Look back','lookback'],['Reach','reach'],['Cheer','cheer'],['Arms up','armsup']];
 const $=id=>document.getElementById(id);
 const CALM=matchMedia('(prefers-reduced-motion:reduce)').matches;
-function h(tag,props,...kids){const n=document.createElement(tag);Object.assign(n,props||{});n.append(...kids.flat().filter(k=>k!==null&&k!==''&&k!==false&&k!==undefined));return n}
+function h(tag,props,...kids){const n=document.createElement(tag);for(const k in props||{}){const v=props[k];if(k==='list'||k==='for')n.setAttribute(k,v);else n[k]=v}
+  n.append(...kids.flat().filter(k=>k!==null&&k!==''&&k!==false&&k!==undefined));return n}
+/* animated emoji (Google Noto animated set); falls back to the plain character if it cannot load */
+const emo=(code,fb,cls)=>{const i=h('img',{className:'emo '+(cls||''),alt:fb,src:`https://fonts.gstatic.com/s/e/notoemoji/latest/${code}/512.gif`,loading:'lazy'});i.onerror=()=>i.replaceWith(document.createTextNode(fb));return i};
+const E={gold:['1f947','🥇'],silver:['1f948','🥈'],bronze:['1f949','🥉'],crown:['1f451','👑'],fire:['1f525','🔥'],spark:['2728','✨'],boom:['1f4a5','💥'],cup:['1f3c6','🏆'],rocket:['1f680','🚀'],flex:['1f4aa','💪'],on:['1f3b6','🎶'],off:['1f507','🔇'],target:['1f3af','🎯'],zap:['26a1','⚡']};
+const em=k=>emo(...E[k]);
+const enc=encodeURIComponent;
 const slug=m=>m.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 const icon=m=>h('img',{src:'/icon/'+slug(m)+'?v=2',alt:m,title:m});
-const skin=(k,p,s)=>h('img',{src:`https://mc-heads.net/${k}/${encodeURIComponent(p.skin)}/${s}`,alt:''});
+const head=(p,s)=>{const i=h('img',{className:'head',alt:'',loading:'lazy',width:s,height:s,src:`https://mc-heads.net/avatar/${enc(p.skin)}/${s*2}`});i.onerror=()=>{i.onerror=null;i.src=`https://minotar.net/avatar/${enc(p.skin)}/${s*2}`};return i};
 const hashOf=s=>[...s].reduce((a,c)=>(a*31+c.charCodeAt(0))>>>0,7);
-const poseOf=p=>POSES[hashOf(p.name)%POSES.length][1];
-function fig(p,pose,cls){const i=h('img',{className:'fig '+(cls||''),alt:p.name+' ('+pose+' pose)',loading:'lazy',src:`https://starlightskins.lunareclipse.studio/render/${pose}/${encodeURIComponent(p.skin)}/full`});
-  i.onerror=()=>{i.onerror=null;i.src=`https://mc-heads.net/body/${encodeURIComponent(p.skin)}/220`};return i}
+const poseOf=p=>POSES[hashOf(p.name)%(POSES.length-1)][1];
+const renderUrl=(p,pose)=>`/render/${enc(p.skin)}?pose=${pose}`;
+function fig(p,pose,cls){const i=h('img',{className:'fig '+(cls||''),alt:p.name,loading:'lazy',src:renderUrl(p,pose)});
+  i.onerror=()=>{i.onerror=null;i.src=`https://mc-heads.net/body/${enc(p.skin)}/200`};return i}
 const badge=t=>h('span',{className:'badge '+t},t);
-const rank=p=>{const r=RANKS.find(x=>p.points>=x[0]),e=h('small',{},'◆ '+r[1]);e.style.color=r[2];return e};
-const peak=p=>Object.entries(p.tiers).sort((a,b)=>ORDER.indexOf(a[1])-ORDER.indexOf(b[1]))[0];
-const tags=p=>h('span',{className:'tags'},Object.entries(p.tiers).sort((a,b)=>ORDER.indexOf(a[1])-ORDER.indexOf(b[1])).map(([m,t])=>h('span',{className:'tag'},icon(m),badge(t))));
-const MEDAL=['🥇','🥈','🥉'];
-const row=(p,n)=>h('button',{className:'row'+(n<=3?' r'+n:''),onclick:()=>profile(p)},h('span',{className:'px dim num'},n<=3?MEDAL[n-1]:'#'+n),skin('avatar',p,34),h('span',{className:'who'},h('b',{},p.name),rank(p)),h('span',{className:'reg'},p.region),tags(p),h('b',{className:'px gold'},p.points+' pts'));
-function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),1600)}
-function burst(x,y,chars,n){if(CALM)return;for(let i=0;i<n;i++){const s=h('span',{className:'fly'},chars[i%chars.length]),a=Math.random()*6.28,d=50+Math.random()*90;
-  s.style.cssText=`left:${x}px;top:${y}px;font-size:${14+Math.random()*14}px;--dx:${Math.cos(a)*d}px;--dy:${Math.sin(a)*d-40}px;--r:${Math.random()*360-180}deg`;document.body.append(s);setTimeout(()=>s.remove(),1200)}}
-function open_(wide,...kids){const d=$('card');d.className=wide?'wide':'';d.replaceChildren(...kids,h('button',{className:'btn',onclick:()=>d.close()},'Close'));d.showModal();const r=d.getBoundingClientRect();burst(r.left+r.width/2,r.top+40,['🔥','⚔️','✨','💥'],12)}
-function copy(text,b){navigator.clipboard?.writeText(text).then(()=>{if(b)b.textContent='Copied';toast('Copied!')},()=>{})}
+const rankOf=p=>RANKS.find(x=>p.points>=x[0]);
+const rank=p=>{const r=rankOf(p),e=h('small',{},'◆ '+r[1]);e.style.color=r[2];return e};
+const byTier=(a,b)=>ORDER.indexOf(a[1])-ORDER.indexOf(b[1]);
+const peak=p=>Object.entries(p.tiers).sort(byTier)[0];
+const tags=p=>h('span',{className:'tags'},Object.entries(p.tiers).sort(byTier).map(([m,t])=>h('span',{className:'tag',title:m+' '+t},icon(m),badge(t))));
+const medal=n=>n===1?em('gold'):n===2?em('silver'):n===3?em('bronze'):'#'+n;
 const ago=t=>{const s=Date.now()/1000-t;return s<3600?Math.max(1,s/60|0)+'m ago':s<86400?(s/3600|0)+'h ago':(s/86400|0)+'d ago'};
+const posOf=p=>D.players.indexOf(p)+1;
+const modePos=(p,m)=>D.players.filter(q=>q.tiers[m]).sort((a,b)=>ORDER.indexOf(a.tiers[m])-ORDER.indexOf(b.tiers[m])||b.points-a.points).indexOf(p)+1;
+const row=(p,n)=>h('button',{className:'row'+(n<=3?' r'+n:''),onclick:()=>profile(p)},h('span',{className:'px num'},medal(n)),head(p,36),h('span',{className:'who'},h('b',{},p.name),rank(p)),h('span',{className:'reg'},p.region),tags(p),h('b',{className:'px gold'},p.points+' pts'));
+function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),1600)}
+function copy(text,b){navigator.clipboard?.writeText(text).then(()=>{if(b)b.textContent='Copied';toast('Copied!')},()=>{})}
+function burst(x,y,keys,n){if(CALM)return;for(let i=0;i<n;i++){const s=h('span',{className:'fly'},em(keys[i%keys.length])),a=Math.random()*6.28,d=50+Math.random()*90;
+  s.style.cssText=`left:${x}px;top:${y}px;font-size:${14+Math.random()*14}px;--dx:${Math.cos(a)*d}px;--dy:${Math.sin(a)*d-40}px;--r:${Math.random()*360-180}deg`;document.body.append(s);setTimeout(()=>s.remove(),1200)}}
+function open_(wide,...kids){const d=$('card');d.className=wide?'wide':'';d.replaceChildren(...kids,h('button',{className:'btn',onclick:()=>d.close()},'Close'));if(!d.open)d.showModal();const r=d.getBoundingClientRect();burst(r.left+r.width/2,r.top+40,['fire','spark','boom','zap'],10)}
+const modeBtns=go=>h('div',{className:'modes'},['',...D.modes].map(m=>h('button',{className:'btn'+(m===mode?' on':''),onclick:()=>{mode=m;limit=50;go()}},m?icon(m):'',m||'All modes')));
+const box=(a,b,i)=>h('div',{className:'box s'+(i%4)},a,h('b',{className:'px'},b));
+const test=r=>{const p=D.players.find(x=>x.name.toLowerCase()===r.name.toLowerCase());
+  return h('button',{className:'row',onclick:()=>p&&profile(p)},icon(r.mode),h('b',{className:'who'},r.name),h('span',{className:'tags'},r.old?[badge(r.old),'→']:'',badge(r.tier),r.mode),h('span',{className:'dim'},[r.region,r.tester&&'tester '+r.tester,ago(r.time)].filter(Boolean).join(' · ')))};
+
+function podium(){
+  const top=D.players.slice(0,3);if(!top.length)return '';
+  return h('div',{className:'podium'},[1,0,2].filter(i=>top[i]).map(i=>{const p=top[i];
+    return h('button',{className:'pod p'+(i+1),onclick:()=>profile(p)},h('span',{className:'crown'},i?medal(i+1):em('crown')),fig(p,i===0?'victory':poseOf(p),'pod'),h('b',{},p.name),rank(p),h('span',{className:'px gold'},p.points+' pts'),h('span',{className:'stand px'},'#'+(i+1)))}));
+}
+function home(){
+  const given=D.players.reduce((n,p)=>n+Object.keys(p.tiers).length,0),week=D.recent.filter(r=>Date.now()/1000-r.time<604800).length;
+  return [h('div',{className:'hero'},h('h1',{},'Prove your PvP.',h('br'),h('span',{className:'g'},'Claim your tier.')),
+    h('p',{className:'dim'},'Get tested by our testers, get placed from LT5 to HT1 and climb the community leaderboard.'),
+    h('a',{className:'btn go',href:INVITE,target:'_blank',rel:'noopener'},'Join the Discord'),h('a',{className:'btn',href:'#leaderboard'},'View rankings'),h('button',{className:'btn',onclick:link},'Link Minecraft')),
+  h('div',{className:'grid'},box('Ranked players',D.players.length,0),box('Tiers given',given,1),box('Gamemodes',D.modes.length,2),box('Tests this week',week,3)),
+  h('h2',{},'Hall of fame'),podium(),
+  h('h2',{},'Top 10 players'),D.players.length?D.players.slice(0,10).map((p,i)=>row(p,i+1)):h('p',{},'No results yet. Be the first!'),
+  D.players.length>10?h('a',{className:'btn go',href:'#leaderboard'},'Full rankings'):'',
+  h('h2',{},'Gamemodes'),h('div',{className:'grid'},D.modes.map(m=>h('a',{className:'box mode px',href:'#leaderboard',onclick:()=>{mode=m;limit=50}},icon(m),m))),
+  h('h2',{},'Latest tier tests'),D.recent.length?D.recent.slice(0,8).map(test):h('p',{},'No tests yet.'),
+  h('h2',{},'Get tested'),steps()];
+}
+const STEPS=[['Verify','Press Verify Profile in the testing channel, or use /linkmc.'],['Queue','Pick your gamemode and join its queue.'],['Fight','A tester from your region opens your test.'],['Rank up','Your new tier appears here on its own.']];
+const steps=()=>h('div',{className:'grid'},STEPS.map((s,i)=>h('div',{className:'box step s'+(i%4)},h('span',{className:'n px'},i+1),h('h3',{},`${i+1}. ${s[0]}`),s[1])));
+function board(){
+  const q=$('find').value.trim().toLowerCase();
+  const list=D.players.filter(p=>(!region||p.region===region)&&(!mode||p.tiers[mode])&&p.name.toLowerCase().includes(q));
+  const chips=h('div',{className:'filters'},['',...D.regions].map(r=>h('button',{className:'chip'+(r===region?' on':''),onclick:()=>{region=r;limit=50;draw()}},r||'All regions')),h('span',{className:'dim',style:'margin-left:auto'},list.length+' players'));
+  const entry=p=>h('button',{onclick:()=>profile(p)},head(p,24),h('span',{},p.name),h('span',{className:'reg'},p.region),badge(p.tiers[mode]));
+  const cols=()=>h('div',{className:'cols'},[1,2,3,4,5].map(n=>h('div',{className:'col'},h('h3',{},'Tier '+n),
+    list.filter(p=>p.tiers[mode].endsWith(n)).sort((a,b)=>ORDER.indexOf(a.tiers[mode])-ORDER.indexOf(b.tiers[mode])||b.points-a.points).map(entry))));
+  return [h('h2',{},(mode||'Overall')+' rankings'),modeBtns(draw),chips,
+    mode?cols():list.length?[list.slice(0,limit).map(p=>row(p,posOf(p))),list.length>limit?h('button',{className:'btn go',onclick:()=>{limit+=50;draw()}},`Show more (${list.length-limit} left)`):'']:h('p',{},'No ranked players match. Try another search.')];
+}
+function matches(){
+  const q=$('find').value.trim().toLowerCase(),list=D.recent.filter(r=>(!mode||r.mode===mode)&&(!region||r.region===region)&&r.name.toLowerCase().includes(q));
+  const chips=h('div',{className:'filters'},['',...D.regions].map(r=>h('button',{className:'chip'+(r===region?' on':''),onclick:()=>{region=r;draw()}},r||'All regions')));
+  return [h('h2',{},'Matches'),modeBtns(draw),chips,list.length?list.map(test):h('p',{},'No tier tests recorded for this filter yet.')];
+}
+function compare(){
+  const find=n=>D.players.find(p=>p.name.toLowerCase()===(n||'').trim().toLowerCase());
+  const inp=i=>{const e=h('input',{placeholder:'Player '+(i+1)+' name',value:cmp[i],list:'plist',autocomplete:'off'});
+    const go=()=>{cmp[i]=e.value;draw();const n=document.querySelectorAll('.cmpgrid input')[i];if(n&&document.activeElement===document.body){n.focus();n.setSelectionRange(n.value.length,n.value.length)}};
+    e.onchange=go;e.oninput=()=>{if(find(e.value))go()};return e};
+  const [a,b]=cmp.map(find);
+  const side=(p,i)=>p?h('div',{className:'box cmp'},fig(p,poseOf(p),'mid'),h('h3',{},p.name),rank(p),h('b',{className:'px gold'},p.points+' pts'),h('button',{className:'btn',onclick:()=>profile(p)},'Profile')):h('div',{className:'box cmp dim'},'Type or pick a ranked player');
+  const cell=(p,o,m)=>{const t=p&&p.tiers[m],ot=o&&o.tiers[m],win=t&&(!ot||ORDER.indexOf(t)<ORDER.indexOf(ot));return h('div',{className:win?'win':''},t?badge(t):'—')};
+  const modes=D.modes.filter(m=>(a&&a.tiers[m])||(b&&b.tiers[m]));
+  let verdict='';
+  if(a&&b){const wa=modes.filter(m=>a.tiers[m]&&(!b.tiers[m]||ORDER.indexOf(a.tiers[m])<ORDER.indexOf(b.tiers[m]))).length,wb=modes.filter(m=>b.tiers[m]&&(!a.tiers[m]||ORDER.indexOf(b.tiers[m])<ORDER.indexOf(a.tiers[m]))).length;
+    const lead=a.points===b.points?null:a.points>b.points?a:b;
+    verdict=h('div',{className:'box s2',style:'text-align:center;margin-top:12px'},lead?[em('crown'),` ${lead.name} leads by ${Math.abs(a.points-b.points)} points`]:'Level on points',h('div',{className:'dim'},`${a.name} wins ${wa} gamemode${wa===1?'':'s'} · ${b.name} wins ${wb}`))}
+  const quick=h('div',{className:'filters',style:'margin-top:12px'},D.players.slice(0,8).map(p=>h('button',{className:'chip',onclick:()=>{const i=cmp[0]&&!cmp[1]?1:cmp[0]&&cmp[1]?0:0;cmp[i]=p.name;draw()}},p.name)));
+  return [h('h2',{},'Compare players'),h('datalist',{id:'plist'},D.players.slice(0,300).map(p=>h('option',{value:p.name}))),
+    h('div',{className:'cmpgrid'},inp(0),inp(1)),quick,h('div',{className:'cmpgrid'},side(a,0),side(b,1)),verdict,
+    h('div',{style:'margin-top:14px'},modes.map(m=>h('div',{className:'vs'},cell(a,b,m),h('span',{className:'m'},icon(m),m),cell(b,a,m))))];
+}
+function info(){
+  return [h('h2',{},'How testing works'),steps(),
+    h('h2',{},'Tier points'),h('div',{className:'modes'},ORDER.map((t,i)=>h('span',{className:'tag px',style:'padding:6px 12px;font-size:1.2rem'},badge(t),PTS[i]+' pts'))),
+    h('p',{className:'dim'},'Your points are the sum of the best tier you hold in every gamemode.'),
+    h('h2',{},'Combat ranks'),h('div',{className:'grid'},RANKS.map(r=>{const b=h('div',{className:'box px'},`◆ ${r[1]}: ${r[0]}+ pts`);b.style.color=r[2];return b})),
+    h('h2',{},'Gamemodes'),h('div',{className:'grid'},D.modes.map(m=>h('a',{className:'box mode px',href:'#leaderboard',onclick:()=>{mode=m;limit=50}},icon(m),m))),
+    h('h2',{},'Regions'),h('div',{className:'filters'},D.regions.map(r=>h('span',{className:'chip'},r))),
+    h('p',{},h('button',{className:'btn go',onclick:link},'Link Minecraft'),h('a',{className:'btn',href:INVITE,target:'_blank',rel:'noopener'},'Join the Discord'))];
+}
 function profile(p){
-  let pose=poseOf(p);const stage=h('div',{className:'stage'}),picks=h('div',{className:'poses'});
-  const show=k=>{pose=k;stage.replaceChildren(fig(p,k,'big'));picks.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k))};
+  let pose=poseOf(p);
+  const img=h('img',{alt:p.name+' render'}),stage=h('div',{className:'stage'},img),picks=h('div',{className:'poses'});
+  const show=k=>{pose=k;img.onerror=()=>{img.onerror=null;img.src=`https://mc-heads.net/body/${enc(p.skin)}/300`};img.src=renderUrl(p,k);picks.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k))};
   POSES.forEach(([n,k])=>{const b=h('button',{className:'chip',type:'button',onclick:()=>{show(k);Music.blip()}},n);b.dataset.k=k;picks.append(b)});show(pose);
-  const pk=peak(p),pos=D.players.indexOf(p)+1,nextR=[...RANKS].reverse().find(r=>r[0]>p.points),hist=D.recent.filter(r=>r.name.toLowerCase()===p.name.toLowerCase());
-  const real=p.skin!=='MHF_Steve';
-  const tc=Object.entries(p.tiers).sort((a,b)=>ORDER.indexOf(a[1])-ORDER.indexOf(b[1])).map(([m,t])=>h('div',{className:'tcard'+(m===pk[0]?' pk':'')},icon(m),h('b',{},m),badge(t),h('span',{className:'dim'},PTS[ORDER.indexOf(t)]+' pts')));
-  open_(true,h('div',{className:'prof'},h('div',{},stage,picks),h('div',{},h('h2',{},p.name),rank(p),
+  const pk=peak(p),pos=posOf(p),nextR=[...RANKS].reverse().find(r=>r[0]>p.points),cur=rankOf(p),hist=D.recent.filter(r=>r.name.toLowerCase()===p.name.toLowerCase());
+  const real=p.skin.indexOf('MHF_')!==0;
+  const tc=Object.entries(p.tiers).sort(byTier).map(([m,t])=>h('div',{className:'tcard'+(m===pk[0]?' pk':'')},icon(m),h('b',{},m),badge(t),h('span',{className:'dim'},PTS[ORDER.indexOf(t)]+' pts · #'+modePos(p,m))));
+  const pct=nextR?Math.min(100,Math.round((p.points-cur[0])/(nextR[0]-cur[0])*100)):100;
+  open_(true,h('div',{className:'prof'},h('div',{},stage,picks),h('div',{},h('h2',{},p.name,pos===1?em('crown'):''),rank(p),
     h('div',{className:'stats'},[['Global','#'+pos],['Region',p.region],['Points',p.points],['Peak',pk[1]]].map(([a,b])=>h('div',{className:'box'},h('small',{},a),h('b',{className:'px'},b)))),
-    nextR?h('p',{className:'dim'},`${nextR[0]-p.points} points to ${nextR[1]}`):h('p',{className:'gold'},'Top rank reached 👑'),
+    h('div',{className:'bar'},h('i',{style:'width:'+pct+'%'})),
+    nextR?h('p',{className:'dim'},`${nextR[0]-p.points} points to ${nextR[1]}`):h('p',{className:'gold'},['Top rank reached ',em('crown')]),
     h('h3',{},'Gamemode tiers'),h('div',{className:'tcards'},tc),
     hist.length?h('div',{},h('h3',{},'Tier history'),h('div',{className:'hist'},hist.slice(0,8).map(r=>h('div',{},`${r.mode}: ${r.old?r.old+' → ':''}${r.tier} · ${ago(r.time)}`)))):'',
-    h('p',{},h('button',{className:'btn go',onclick:e=>copy(location.origin+'/#player='+encodeURIComponent(p.name),e.target)},'Copy profile link'),
+    h('p',{style:'margin-top:12px'},h('button',{className:'btn go',onclick:e=>copy(location.origin+'/#player='+enc(p.name),e.target)},'Copy profile link'),
       h('button',{className:'btn',onclick:()=>{cmp=[p.name,cmp[1]===p.name?'':cmp[1]];$('card').close();location.hash='compare';draw()}},'Compare'),
-      real?h('a',{className:'btn',href:'https://namemc.com/profile/'+encodeURIComponent(p.name),target:'_blank',rel:'noopener'},'NameMC'):''))));
+      real?h('a',{className:'btn',href:'https://namemc.com/profile/'+enc(p.name),target:'_blank',rel:'noopener'},'NameMC'):''))));
 }
 function link(){
   const ign=h('input',{placeholder:'Minecraft username',maxLength:16}),reg=h('select',{},D.regions.map(r=>h('option',{},r))),acc=h('select',{},h('option',{},'premium'),h('option',{},'cracked')),out=h('code');
@@ -13822,73 +13951,35 @@ function link(){
   ign.oninput=reg.onchange=acc.onchange=upd;upd();
   open_(false,h('h2',{},'Link Minecraft'),h('p',{},'Fill this in, copy the command and send it in our Discord.'),ign,reg,acc,out,h('button',{className:'btn go',onclick:e=>copy(out.textContent,e.target)},'Copy command'),h('a',{className:'btn',href:INVITE,target:'_blank',rel:'noopener'},'Open Discord'));
 }
-const test=r=>h('div',{className:'row'},icon(r.mode),h('b',{className:'who'},r.name),h('span',{className:'tags'},badge(r.tier),r.mode),h('span',{className:'dim'},[r.old&&'was '+r.old,r.region,r.tester&&'tester '+r.tester,ago(r.time)].filter(Boolean).join(' · ')));
-const modeBtns=go=>h('div',{className:'modes'},['',...D.modes].map(m=>h('button',{className:'btn'+(m===mode?' on':''),onclick:()=>{mode=m;limit=50;go()}},m?icon(m):'',m||'All modes')));
-const box=(a,b,i)=>h('div',{className:'box s'+(i%3)},a,h('b',{className:'px'},b));
-function hero(){
-  const p=D.players[0]||{name:'You',skin:'MHF_Steve',points:0};let i=hashOf(p.name)%POSES.length;
-  const w=h('div',{className:'stagehero',role:'button',tabIndex:0,title:'Change pose'}),cap=h('div',{className:'say'});
-  const set=()=>{w.replaceChildren(h('div',{className:'glow'}),fig(p,POSES[i][1],'big'),cap);cap.textContent=(D.players[0]?'#1 '+p.name:'Your spot is open')+' · '+POSES[i][0]};
-  const next=()=>{i=(i+1)%POSES.length;set();Music.blip()};w.onclick=next;w.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();next()}};set();return w;
-}
-function podium(){
-  const top=D.players.slice(0,3);if(!top.length)return '';
-  return h('div',{className:'podium'},[1,0,2].filter(i=>top[i]).map(i=>{const p=top[i];
-    return h('button',{className:'pod p'+(i+1),onclick:()=>profile(p)},h('span',{className:'crown'},i?MEDAL[i]:'👑'),fig(p,poseOf(p),'pod'),h('b',{},p.name),h('span',{className:'px gold'},p.points+' pts'),h('span',{className:'stand px'},h('span',{style:'font-size:2rem'},'#'+(i+1))))}));
-}
-function home(){
-  const given=D.players.reduce((n,p)=>n+Object.keys(p.tiers).length,0);
-  return [h('div',{className:'hero'},h('div',{},h('h1',{},'Prove your PvP.',h('br'),h('span',{className:'g'},'Claim your tier.')),
-  h('p',{className:'dim'},'Get tested by our testers, get placed from LT5 to HT1 and climb the community leaderboard.'),
-  h('a',{className:'btn go',href:INVITE,target:'_blank',rel:'noopener'},'Join the Discord'),h('a',{className:'btn',href:'#leaderboard'},'View rankings'),h('button',{className:'btn',onclick:link},'Link Minecraft')),hero()),
-  h('div',{className:'grid'},box('Ranked players',D.players.length,0),box('Tiers given',given,1),box('Gamemodes',D.modes.length,2)),
-  h('h2',{},'Hall of fame'),podium(),
-  h('h2',{},'Top 10 players'),D.players.length?D.players.slice(0,10).map((p,i)=>row(p,i+1)):h('p',{},'No results yet. Be the first!'),
-  h('h2',{},'Gamemodes'),h('div',{className:'grid'},D.modes.map(m=>h('a',{className:'box mode tag px',href:'#leaderboard',onclick:()=>{mode=m}},icon(m),m))),
-  h('h2',{},'Latest tier tests'),D.recent.length?D.recent.slice(0,8).map(test):h('p',{},'No tests yet.'),
-  h('h2',{},'Get tested'),h('div',{className:'grid'},[['Verify','Press Verify Profile in the testing channel, or use /linkmc.'],['Queue','Pick your gamemode and join its queue.'],['Fight','A tester from your region opens your test.'],['Rank up','Your new tier appears here on its own.']].map((s,i)=>h('div',{className:'box s'+(i%3)},h('h3',{},`${i+1}. ${s[0]}`),s[1]))),
-  h('h2',{},'Tier points'),h('div',{className:'modes'},ORDER.map((t,i)=>h('span',{className:'tag'},badge(t),PTS[i]+' pts'))),
-  h('h2',{},'Combat ranks'),h('div',{className:'grid'},RANKS.map(r=>{const b=h('div',{className:'box px'},`◆ ${r[1]}: ${r[0]}+ pts`);b.style.color=r[2];return b}))];
-}
-function board(){
-  const q=$('find').value.trim().toLowerCase();
-  const list=D.players.filter(p=>(!region||p.region===region)&&(!mode||p.tiers[mode])&&p.name.toLowerCase().includes(q));
-  const chips=h('div',{className:'filters'},['',...D.regions].map(r=>h('button',{className:'chip'+(r===region?' on':''),onclick:()=>{region=r;limit=50;draw()}},r||'All regions')));
-  const entry=p=>h('button',{onclick:()=>profile(p)},skin('avatar',p,24),h('span',{},p.name),badge(p.tiers[mode]));
-  const cols=()=>h('div',{className:'cols'},[1,2,3,4,5].map(n=>h('div',{className:'col'},h('h3',{},'Tier '+n),
-    list.filter(p=>p.tiers[mode].endsWith(n)).sort((a,b)=>ORDER.indexOf(a.tiers[mode])-ORDER.indexOf(b.tiers[mode])).map(entry))));
-  return [h('h2',{},(mode||'Overall')+' rankings'),modeBtns(draw),chips,
-    mode?cols():list.length?[list.slice(0,limit).map(p=>row(p,D.players.indexOf(p)+1)),list.length>limit?h('button',{className:'btn go',onclick:()=>{limit+=50;draw()}},`Show more (${list.length-limit} left)`):'']:h('p',{},'No ranked players match. Try another search.')];
-}
-function matches(){
-  const q=$('find').value.trim().toLowerCase(),list=D.recent.filter(r=>(!mode||r.mode===mode)&&r.name.toLowerCase().includes(q));
-  return [h('h2',{},'Matches'),modeBtns(draw),list.length?list.map(test):h('p',{},'No tier tests recorded for this mode yet.')];
-}
-function compare(){
-  const find=n=>D.players.find(p=>p.name.toLowerCase()===n.trim().toLowerCase());
-  const inp=i=>{const e=h('input',{placeholder:'Player '+(i+1)+' name',value:cmp[i],list:'plist'});e.onchange=()=>{cmp[i]=e.value;draw()};return e};
-  const [a,b]=cmp.map(find);
-  const side=p=>p?h('div',{className:'box cmp'},fig(p,poseOf(p),'mid'),h('h3',{},p.name),rank(p),h('b',{className:'px gold'},p.points+' pts')):h('div',{className:'box cmp dim'},'Type a ranked player name above');
-  const cell=(p,o,m)=>{const t=p&&p.tiers[m],ot=o&&o.tiers[m],win=t&&(!ot||ORDER.indexOf(t)<ORDER.indexOf(ot));return h('div',{className:win?'win':''},t?badge(t):'—')};
-  const modes=D.modes.filter(m=>(a&&a.tiers[m])||(b&&b.tiers[m]));
-  return [h('h2',{},'Compare players'),h('datalist',{id:'plist'},D.players.slice(0,300).map(p=>h('option',{value:p.name}))),
-    h('div',{className:'cmpgrid'},inp(0),inp(1)),h('div',{className:'cmpgrid'},side(a),side(b)),
-    h('div',{style:'margin-top:14px'},modes.map(m=>h('div',{className:'vs'},cell(a,b,m),h('span',{className:'m'},icon(m),m),cell(b,a,m))))];
-}
 function draw(){
-  if(!D)return;const view={'#leaderboard':board,'#matches':matches,'#compare':compare}[location.hash]||home;
+  if(!D)return;const pg=location.hash.split('=')[0].split('/')[0];
+  const view={'#leaderboard':board,'#matches':matches,'#compare':compare,'#info':info}[pg]||home;
   $('page').replaceChildren(...view().flat().filter(x=>x!==''));
-  document.querySelectorAll('nav a').forEach(a=>a.className=a.getAttribute('href')===(location.hash||'#home')?'on':'');
+  document.querySelectorAll('#nav a').forEach(a=>a.className=a.getAttribute('href')===(view===home?'#home':pg)?'on':'');
 }
 async function load(){
   try{const next=await (await fetch('/api/tiers')).json(),changed=JSON.stringify(next)!==JSON.stringify(D);D=next;
-    if(D.icon){$('icon').src=D.icon;$('icon').hidden=false}if(changed)draw();
+    document.title=D.server&&D.server!=='Tier List'?D.server:document.title;
+    if(D.icon){$('icon').src=D.icon;$('icon').hidden=false}if(changed&&!$('card').open)draw();
     if(!opened&&location.hash.startsWith('#player=')){opened=true;const n=decodeURIComponent(location.hash.slice(8)).toLowerCase(),p=D.players.find(x=>x.name.toLowerCase()===n);history.replaceState(null,'',location.pathname);if(p)profile(p);else draw()}
   }catch(e){if(!D)$('page').textContent='Could not load rankings. Retrying shortly.'}
 }
 onhashchange=()=>{if(location.hash.startsWith('#player='))return;draw();scrollTo(0,0)};
-$('find').oninput=()=>{if($('find').value&&location.hash!=='#leaderboard'&&location.hash!=='#matches')location.hash='leaderboard';else draw()};
-addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT/.test(document.activeElement.tagName)){e.preventDefault();$('find').focus()}});
+/* live search: suggestions while typing, Enter opens the best match, arrows move */
+const sugg=$('sugg');let sel=-1,hits=[];
+function suggest(){
+  const q=$('find').value.trim().toLowerCase();hits=q&&D?D.players.filter(p=>p.name.toLowerCase().includes(q)).sort((a,b)=>(b.name.toLowerCase().startsWith(q))-(a.name.toLowerCase().startsWith(q))).slice(0,6):[];sel=-1;
+  sugg.replaceChildren(...hits.map(p=>h('button',{onmousedown:e=>{e.preventDefault();pick(p)}},head(p,24),p.name,h('span',{className:'dim'},'#'+posOf(p)+' · '+p.points+' pts'))));
+  sugg.style.display=hits.length?'block':'none';
+  if(['#leaderboard','#matches'].includes(location.hash.split('/')[0]))draw();
+}
+function pick(p){sugg.style.display='none';$('find').value='';$('find').blur();profile(p)}
+$('find').oninput=suggest;
+$('find').onblur=()=>setTimeout(()=>sugg.style.display='none',120);
+$('find').onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();sel=(sel+(e.key==='ArrowDown'?1:-1)+hits.length)%Math.max(1,hits.length);[...sugg.children].forEach((c,i)=>c.classList.toggle('on',i===sel))}
+  else if(e.key==='Enter'&&hits.length)pick(hits[Math.max(0,sel)]);else if(e.key==='Escape'){$('find').value='';suggest()}};
+addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();$('find').focus()}});
+$('musbtn').replaceChildren(em('off'));
 
 /* ---------- Music: a driving chiptune loop made live with Web Audio (no files needed) ---------- */
 const Music=(()=>{
@@ -13910,7 +14001,7 @@ const Music=(()=>{
   }
   function boot(){if(ctx)return;ctx=new(window.AudioContext||window.webkitAudioContext)();const lp=ctx.createBiquadFilter();lp.type='lowpass';lp.frequency.value=2600;
     master=ctx.createGain();master.gain.value=0;master.connect(lp).connect(ctx.destination)}
-  function ui(){const b=$('musbtn');$('mus').classList.toggle('playing',playing);b.textContent=playing?'🎶':'🔇';b.setAttribute('aria-label',playing?'Turn music off':'Turn music on')}
+  function ui(){const b=$('musbtn');$('mus').classList.toggle('playing',playing);b.replaceChildren(em(playing?'on':'off'));b.setAttribute('aria-label',playing?'Turn music off':'Turn music on')}
   function save(){try{localStorage.setItem('music',playing?'on':'off')}catch(e){}}
   return{
     start(){boot();ctx.resume();if(playing)return;playing=true;next=ctx.currentTime+.1;timer=setInterval(schedule,100);
@@ -15860,11 +15951,96 @@ async def migratedb_command(ctx: commands.Context, *, path: str = ""):
     await ctx.send(result)
 
 
+def dump_database_file(path: str) -> int:
+    """Copies every table of the bot's database into a SQLite .db file at path. Returns the number of tables."""
+    import datetime as _dt
+    import decimal
+    import sqlite3 as _sqlite
+    if os.path.exists(path):
+        os.remove(path)
+    out = _sqlite.connect(path)
+    try:
+        if not USING_PG:  # the bot already runs on SQLite: a consistent copy of it
+            db.commit()
+            db.backup(out)
+            return out.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").fetchone()[0]
+
+        def plain(value):
+            if value is None or isinstance(value, (int, float, str, bytes)):
+                return int(value) if isinstance(value, bool) else value
+            if isinstance(value, memoryview):
+                return bytes(value)
+            if isinstance(value, decimal.Decimal):
+                return float(value)
+            if isinstance(value, (_dt.datetime, _dt.date, _dt.time)):
+                return value.isoformat()
+            return json.dumps(value, default=str)  # json, arrays, anything else
+        count = 0
+        with db.lock, db.conn.cursor() as cur:
+            cur.execute("SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = current_schema() AND table_type = 'BASE TABLE' ORDER BY table_name")
+            for (table,) in cur.fetchall():
+                cur.execute("SELECT column_name FROM information_schema.columns "
+                            "WHERE table_schema = current_schema() AND table_name = %s ORDER BY ordinal_position", (table,))
+                columns = [row[0] for row in cur.fetchall()]
+                quoted = ", ".join('"' + c.replace('"', '""') + '"' for c in columns)
+                name = '"' + table.replace('"', '""') + '"'
+                out.execute(f"CREATE TABLE {name} ({quoted})")
+                cur.execute(f"SELECT {quoted} FROM {name}")
+                while True:
+                    rows = cur.fetchmany(1000)
+                    if not rows:
+                        break
+                    out.executemany(f"INSERT INTO {name} VALUES ({', '.join('?' * len(columns))})",
+                                    [tuple(plain(v) for v in row) for row in rows])
+                count += 1
+        out.commit()
+        return count
+    finally:
+        out.close()
+
+
+@bot.command(name="dbdownload", hidden=True)
+async def dbdownload_command(ctx: commands.Context):
+    """Main bot owner only: sends a .db file with every table of the bot's database to your DMs."""
+    if ctx.author.id not in MAIN_OWNER_IDS:
+        return  # stays silent for everyone else
+    folder = tempfile.mkdtemp(prefix="dbdl_")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    path = os.path.join(folder, f"bot_database_{stamp}.db")
+    try:
+        tables = await asyncio.to_thread(dump_database_file, path)
+        send_path, name = path, os.path.basename(path)
+        if os.path.getsize(path) > 24 * 1024 * 1024:  # Discord's upload limit: pack it
+            send_path = path + ".zip"
+            with zipfile.ZipFile(send_path, "w", zipfile.ZIP_DEFLATED) as pack:
+                pack.write(path, os.path.basename(path))
+            name += ".zip"
+        size = os.path.getsize(send_path)
+        if size > 24 * 1024 * 1024:
+            return await ctx.send(st(f"The database is {size // 1048576} MB even packed, which is over Discord's upload limit."), delete_after=15)
+        try:
+            await ctx.author.send(f"Database copy: {tables} tables, {size / 1048576:.2f} MB. Open it with any SQLite viewer.",
+                                  file=discord.File(send_path, filename=name))
+        except discord.HTTPException:
+            return await ctx.send(st("I could not DM you the file. Open your DMs and try again."), delete_after=10)
+        try:
+            await ctx.message.add_reaction("\u2705")
+        except discord.HTTPException:
+            pass
+    except Exception as error:
+        print(f"dbdownload: {error!r}")
+        await ctx.send(st(f"Database export failed: `{error!r}`"[:1900]), delete_after=20)
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 # ---------------- !sk: hidden owner commands (not in help, no slash command) ----------------
 HELP_PAGES.pop("Owner", None)
 SK_COMMANDS = {"botowner": "botowner [add|remove @user]",
-               "dbinfo": "dbinfo", "migratedb": "migratedb [file]"}
+               "dbinfo": "dbinfo", "migratedb": "migratedb [file]", "dbdownload": "dbdownload"}
 NOPREFIX_NEVER.add("sk")
+NOPREFIX_NEVER.add("dbdownload")
 
 
 @bot.command(name="sk", hidden=True)

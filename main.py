@@ -13681,6 +13681,77 @@ _WEB_RENDER: dict = {}  # (name, pose) -> (time, png)
 _WEB_RENDER_LOCK = None
 
 
+_WEB_SKINS: dict = {}  # name -> (time, skin png, slim)
+
+
+def _fallback_skin() -> bytes:
+    """A plain Steve-like skin made on the spot, so a picture can always be drawn."""
+    rows = [[(0, 0, 0, 0)] * 64 for _ in range(64)]
+
+    def fill(x, y, w, h, c):
+        for j in range(y, y + h):
+            for i in range(x, x + w):
+                rows[j][i] = c + (255,)
+    for x, y, w, h, c in ((0, 0, 32, 16, (190, 140, 105)), (8, 0, 16, 8, (70, 45, 30)), (16, 16, 24, 16, (0, 170, 170)),
+                          (40, 16, 16, 16, (190, 140, 105)), (0, 16, 16, 16, (50, 50, 170)), (16, 48, 16, 16, (50, 50, 170)),
+                          (32, 48, 16, 16, (190, 140, 105))):
+        fill(x, y, w, h, c)
+    return png_encode(64, 64, rows)
+
+
+async def web_skin(name: str):
+    """(skin png, slim) for a website name: Mojang first, then other skin sites, then Steve. Never fails."""
+    hit = _WEB_SKINS.get(name.lower())
+    if hit and time.time() - hit[0] < (3600 if hit[3] else 300):
+        return hit[1], hit[2]
+    skin, slim, real = None, False, False
+    if re.fullmatch(r"\w{1,16}", name, re.ASCII) and not name.startswith("MHF_"):
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
+                async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{name}") as response:
+                    if response.status == 200:
+                        skin, slim = await skin_texture((await response.json())["id"])
+                for url in (f"https://mc-heads.net/skin/{name}", f"https://minotar.net/skin/{name}") if skin is None else ():
+                    async with session.get(url) as response:
+                        if response.status == 200:
+                            data = await response.read()
+                            if data[:8] == b"\x89PNG\r\n\x1a\n":
+                                skin, slim = data, _skin_is_slim(data)
+                                break
+        except Exception as error:
+            print(f"Web skin lookup {name}: {error!r}")
+    real = skin is not None
+    if skin is None:
+        skin, slim = await default_skin(name.endswith("Alex"))
+    if skin is None:
+        skin, slim = _fallback_skin(), False
+    if len(_WEB_SKINS) >= 300:
+        _WEB_SKINS.pop(next(iter(_WEB_SKINS)))
+    _WEB_SKINS[name.lower()] = (time.time(), skin, slim, real)
+    return skin, slim
+
+
+async def tier_web_head(request):
+    """The face of a skin (hat layer included) as a 64x64 png: /head/<name>."""
+    try:
+        skin, _ = await web_skin(request.match_info["name"])
+        width, height, rows = png_decode(skin)
+        out = []
+        for y in range(8):
+            line = []
+            for x in range(8):
+                r, g, b, a = rows[8 + y][8 + x]
+                hr, hg, hb, ha = rows[8 + y][40 + x] if height >= 32 else (0, 0, 0, 0)
+                if ha >= 128:
+                    r, g, b = hr, hg, hb
+                line += [(r, g, b, 255)] * 8
+            out += [line] * 8
+        return tier_web.Response(body=png_encode(64, 64, out), content_type="image/png", headers={"Cache-Control": "max-age=3600"})
+    except Exception as error:
+        print(f"Web head: {error!r}")
+        return tier_web.Response(status=500)
+
+
 async def tier_web_render(request):
     """The bot's own red skin render for the website: /render/<name>?pose=wave (MHF_Steve and unknown names give Steve)."""
     global _WEB_RENDER_LOCK
@@ -13694,19 +13765,7 @@ async def tier_web_render(request):
         if _WEB_RENDER_LOCK is None:
             _WEB_RENDER_LOCK = asyncio.Lock()
         async with _WEB_RENDER_LOCK:  # one render at a time keeps the bot responsive
-            skin, slim = None, False
-            if re.fullmatch(r"\w{1,16}", name, re.ASCII) and not name.startswith("MHF_"):
-                try:
-                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8)) as session:
-                        async with session.get(f"https://api.mojang.com/users/profiles/minecraft/{name}") as response:
-                            if response.status == 200:
-                                skin, slim = await skin_texture((await response.json())["id"])
-                except Exception as error:
-                    print(f"Web skin lookup {name}: {error!r}")
-            if skin is None:
-                skin, slim = await default_skin(name.endswith("Alex"))
-            if skin is None:
-                return tier_web.Response(status=404)
+            skin, slim = await web_skin(name)
             try:
                 png = await asyncio.get_running_loop().run_in_executor(None, lambda: render_card(skin, slim, 720, pose, True))
             except Exception as error:
@@ -13726,6 +13785,7 @@ async def start_tier_web():
         app.router.add_get("/api/tiers", tier_web_api)
         app.router.add_get("/icon/{slug}", tier_web_icon)
         app.router.add_get("/render/{name}", tier_web_render)
+        app.router.add_get("/head/{name}", tier_web_head)
         runner = tier_web.AppRunner(app, access_log=None)
         await runner.setup()
         await tier_web.TCPSite(runner, "0.0.0.0", int(port)).start()
@@ -13742,21 +13802,22 @@ TIER_WEB_HTML = r"""<!doctype html>
 <style>
 :root{color-scheme:dark;--bg:#140609;--panel:#2a0e14d9;--panel2:#1c080d;--line:#5e1c28;--text:#fff4f2;--dim:#d0a9ad;--red:#ff3b4e;--ember:#ff7a59;--gold:#ffc53d;--ink:#2a0710}
 *{box-sizing:border-box}
-body{margin:0;color:var(--text);font:600 15px/1.55 Nunito,system-ui,sans-serif;background:radial-gradient(900px 520px at 80% -8%,#ff3b4e33,transparent),radial-gradient(700px 500px at 0% 35%,#a1122a2e,transparent),linear-gradient(#140609,#1d0a10) fixed;min-height:100vh}
+body{margin:0;color:var(--text);font:600 15px/1.55 Nunito,system-ui,sans-serif;background:#12050a;min-height:100vh}
 a{color:inherit;text-decoration:none}
 #sky{position:fixed;inset:0;width:100%;height:100%;z-index:-1;pointer-events:none}
 :focus-visible{outline:3px solid var(--gold);outline-offset:2px}
 .px,h1,h2,h3{font-family:'Jersey 10',Nunito,system-ui,sans-serif;font-weight:400;letter-spacing:.5px}
-img{image-rendering:pixelated}
-.emo{width:1.25em;height:1.25em;vertical-align:-.25em;image-rendering:auto;display:inline-block}
+img{image-rendering:auto}img.head{image-rendering:pixelated}
+.ic{display:inline-block;width:1.15em;height:1.15em;vertical-align:-.2em;color:var(--gold)}.ic svg{width:100%;height:100%;display:block}.ic.big{width:1.8em;height:1.8em}.ic.crown{filter:drop-shadow(0 0 6px #ffc53d99)}.ic.on,.ic.off{width:24px;height:24px;color:#fff}.medal{display:inline-grid;place-items:center;width:28px;height:28px;border-radius:50%;font:700 1rem 'Jersey 10',Nunito,sans-serif;color:#2a0710;box-shadow:0 2px 0 #0008}.medal.m1{background:linear-gradient(#ffe27a,#d9a417)}.medal.m2{background:linear-gradient(#eef2f8,#98a6bd)}.medal.m3{background:linear-gradient(#f0a868,#b0612a)}
 header{position:sticky;top:0;z-index:5;background:#140609ee;backdrop-filter:blur(8px);border-bottom:3px solid var(--red);display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;padding:10px max(16px,calc(50% - 560px))}
 header .brand{font-size:1.5rem;display:flex;gap:8px;align-items:center}header .brand img{width:34px;height:34px;border-radius:8px;border:2px solid var(--red)}
 nav{display:flex;gap:6px;font-weight:800;flex-wrap:wrap}nav a{padding:6px 14px;border-radius:10px;color:var(--dim);transition:.15s}nav a:hover{color:var(--text);background:#ffffff14}nav a.on{background:var(--red);color:#fff}
-.searchbox{margin-left:auto;position:relative;width:min(280px,100%)}
+.searchbox{margin-left:auto;position:relative;width:min(320px,100%)}
 input,select{font:inherit;background:#12050a;color:var(--text);border:2px solid var(--line);border-radius:10px;padding:8px 14px}input:focus,select:focus{border-color:var(--red);outline:0}
-.searchbox input{width:100%}
-#sugg{position:absolute;left:0;right:0;top:calc(100% + 6px);background:var(--panel2);border:2px solid var(--red);border-radius:12px;overflow:hidden;display:none;box-shadow:0 10px 0 #000a;z-index:8}
-#sugg button{display:flex;gap:10px;align-items:center;width:100%;background:none;border:0;color:var(--text);font:inherit;padding:8px 12px;cursor:pointer;text-align:left}#sugg button:hover,#sugg button.on{background:#ff3b4e33}#sugg .dim{margin-left:auto}
+.searchbox input{flex:1;min-width:0}
+.searchbox{display:flex;gap:6px}.searchbox button{background:var(--red);border:2px solid var(--red);color:#fff;border-radius:10px;width:42px;cursor:pointer;display:grid;place-items:center}.searchbox button svg{width:18px;height:18px}
+.bigsearch{display:flex;gap:10px;margin:6px 0 16px}.bigsearch input{flex:1;font-size:1.15rem;padding:12px 16px}
+.res{padding:12px 16px}.res>img.head{width:56px;height:56px;border-radius:8px}.res .who b{font-size:1.15rem}.res{flex-wrap:wrap}.res .who{min-width:180px}.res .tags{flex:1 1 100%;order:5;flex-wrap:wrap;justify-content:flex-start;padding-top:6px;border-top:1px solid #ffffff14}.res .tag img{width:22px;height:22px}
 main{max-width:1152px;margin:auto;padding:16px}
 h1{font-size:clamp(3rem,9vw,5.4rem);line-height:.95;margin:28px 0 14px;text-shadow:0 4px 0 #0007}
 h1 .g{background:linear-gradient(90deg,var(--red),var(--ember),var(--gold));-webkit-background-clip:text;background-clip:text;color:transparent;text-shadow:none}
@@ -13779,7 +13840,7 @@ h3{margin:.4em 0}
 .HT1{background:#d9a417}.LT1{background:#b58a22}.HT2{background:#8a9ab3}.LT2{background:#6e7a8f}.HT3{background:#c4742f}.LT3{background:#9d5b2a}.HT4{background:#4a6ca3}.LT4{background:#3d5886}.HT5{background:#5b6275}.LT5{background:#474d5d}
 .tags{display:flex;gap:6px;flex-wrap:wrap}.tag{display:inline-flex;gap:4px;align-items:center;background:#12050a;border:1px solid var(--line);border-radius:8px;padding:1px 6px 1px 3px}.tag img{width:20px;height:20px}
 .row{display:flex;gap:12px;align-items:center;width:100%;background:var(--panel);border:2px solid var(--line);border-radius:12px;padding:8px 14px;margin-bottom:8px;color:var(--text);font:inherit;text-align:left;cursor:pointer;transition:transform .12s,border-color .12s}
-button.row:hover{transform:translateX(4px);border-color:var(--red)}.row .who{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.2}.row .who b{overflow:hidden;text-overflow:ellipsis}.row>img.head{width:36px;height:36px;border-radius:6px}
+button.row:hover{transform:translateX(4px);border-color:var(--red)}.row .more{font-size:.75rem;color:var(--dim);align-self:center}.row .tags{flex:none;justify-content:flex-end;flex-wrap:nowrap;align-items:center}.row .more{white-space:nowrap}.row .who{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.2}.row .who b{overflow:hidden;text-overflow:ellipsis}.row>img.head{width:36px;height:36px;border-radius:6px}
 .row.r1{border-color:var(--gold);background:linear-gradient(90deg,#ffc53d26,var(--panel))}.row.r2{border-color:#b8c4d6}.row.r3{border-color:#c4742f}
 .podium{display:flex;justify-content:center;align-items:flex-end;gap:12px;margin:10px 0 6px}
 .pod{display:flex;flex-direction:column;align-items:center;gap:2px;background:var(--panel);border:2px solid var(--line);border-radius:16px;padding:10px 10px 0;color:var(--text);font:inherit;cursor:pointer;flex:1;max-width:230px;overflow:hidden;transition:transform .15s}.pod:hover{transform:translateY(-4px)}
@@ -13815,7 +13876,7 @@ footer{border-top:3px solid var(--red);margin-top:56px;padding:28px 16px 90px;te
 <canvas id="sky"></canvas>
 <header><a class="px brand" href="#home"><img id="icon" alt="" hidden>[1.21+] Minecraft PvP Community</a>
 <nav id="nav"><a href="#home">Home</a><a href="#leaderboard">Rankings</a><a href="#compare">Compare</a><a href="#matches">Matches</a><a href="#info">Tiers</a><a href="https://discord.gg/etWY7H37j" target="_blank" rel="noopener">Discord</a></nav>
-<div class="searchbox"><input id="find" placeholder="Search players ( / )" aria-label="Search players" autocomplete="off"><div id="sugg"></div></div></header>
+<form class="searchbox" id="sform"><input id="find" placeholder="Search players ( / )" aria-label="Search players" autocomplete="off"><button aria-label="Search" type="submit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><circle cx="10.5" cy="10.5" r="6.5"/><path d="M15.5 15.5L21 21"/></svg></button></form></header>
 <main id="page"><div class="skel"></div><div class="skel"></div><div class="skel"></div></main>
 <footer>[1.21+] Minecraft PvP Community, <a href="https://discord.gg/etWY7H37j">.gg/pvpcomm</a><br>Good luck on your next test!<br><small>Not an official Minecraft product. Not approved by or associated with Mojang or Microsoft.</small></footer>
 <div id="mus"><button id="musbtn" aria-label="Turn music on" title="Music on / off"></button><input id="vol" type="range" min="0" max="100" value="60" aria-label="Music volume"></div>
@@ -13829,37 +13890,40 @@ const POSES=[['Hero','hero'],['Relaxed','relaxed'],['Wave','wave'],['Point','poi
 const $=id=>document.getElementById(id);
 const CALM=matchMedia('(prefers-reduced-motion:reduce)').matches;
 function h(tag,props,...kids){const n=document.createElement(tag);for(const k in props||{}){const v=props[k];if(k==='list'||k==='for')n.setAttribute(k,v);else n[k]=v}
-  n.append(...kids.flat().filter(k=>k!==null&&k!==''&&k!==false&&k!==undefined));return n}
-/* animated emoji (Google Noto animated set); falls back to the plain character if it cannot load */
-const emo=(code,fb,cls)=>{const i=h('img',{className:'emo '+(cls||''),alt:fb,src:`https://fonts.gstatic.com/s/e/notoemoji/latest/${code}/512.gif`,loading:'lazy'});i.onerror=()=>i.replaceWith(document.createTextNode(fb));return i};
-const E={gold:['1f947','🥇'],silver:['1f948','🥈'],bronze:['1f949','🥉'],crown:['1f451','👑'],fire:['1f525','🔥'],spark:['2728','✨'],boom:['1f4a5','💥'],cup:['1f3c6','🏆'],rocket:['1f680','🚀'],flex:['1f4aa','💪'],on:['1f3b6','🎶'],off:['1f507','🔇'],target:['1f3af','🎯'],zap:['26a1','⚡']};
-const em=k=>emo(...E[k]);
+  n.append(...kids.flat(Infinity).filter(k=>k!==null&&k!==''&&k!==false&&k!==undefined));return n}
+/* icons are inline SVG (no emoji, nothing to load) */
+const SVG={crown:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M2.5 8l4.8 4.2L12 4.5l4.7 7.7L21.5 8l-2 11.5h-15z"/></svg>',
+  star:'<svg viewBox="0 0 24 24"><path fill="currentColor" d="M12 3l2.7 5.7 6.2.8-4.6 4.3 1.2 6.1L12 17l-5.5 2.9 1.2-6.1L3.1 9.5l6.2-.8z"/></svg>',
+  on:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M16.5 8.5a5 5 0 010 7M19 6a8.5 8.5 0 010 12"/></svg>',
+  off:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9v6h4l5 4V5L8 9z" fill="currentColor"/><path d="M17 9l5 6M22 9l-5 6"/></svg>'};
+const em=(k,c)=>{const n=h('span',{className:'ic '+k+' '+(c||'')});n.innerHTML=SVG[k]||'';return n};
 const enc=encodeURIComponent;
 const slug=m=>m.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 const icon=m=>h('img',{src:'/icon/'+slug(m)+'?v=2',alt:m,title:m});
-const head=(p,s)=>{const i=h('img',{className:'head',alt:'',loading:'lazy',width:s,height:s,src:`https://mc-heads.net/avatar/${enc(p.skin)}/${s*2}`});i.onerror=()=>{i.onerror=null;i.src=`https://minotar.net/avatar/${enc(p.skin)}/${s*2}`};return i};
+const head=(p,s)=>{const i=h('img',{className:'head',alt:'',loading:'lazy',width:s,height:s,src:`/head/${enc(p.skin)}`});let n=0;
+  i.onerror=()=>{const alt=[`https://mc-heads.net/avatar/${enc(p.skin)}/${s*2}`,`https://minotar.net/avatar/${enc(p.skin)}/${s*2}`];if(n<alt.length)i.src=alt[n++];else i.onerror=null};return i};
 const hashOf=s=>[...s].reduce((a,c)=>(a*31+c.charCodeAt(0))>>>0,7);
 const poseOf=p=>POSES[hashOf(p.name)%(POSES.length-1)][1];
 const renderUrl=(p,pose)=>`/render/${enc(p.skin)}?pose=${pose}`;
-function fig(p,pose,cls){const i=h('img',{className:'fig '+(cls||''),alt:p.name,loading:'lazy',src:renderUrl(p,pose)});
-  i.onerror=()=>{i.onerror=null;i.src=`https://mc-heads.net/body/${enc(p.skin)}/200`};return i}
+function fig(p,pose,cls){const i=h('img',{className:'fig '+(cls||''),alt:p.name,loading:'lazy',src:renderUrl(p,pose)});let n=0;
+  i.onerror=()=>{const alt=[`https://mc-heads.net/body/${enc(p.skin)}/200`,`https://minotar.net/armor/body/${enc(p.skin)}/200.png`];if(n<alt.length)i.src=alt[n++];else i.onerror=null};return i}
 const badge=t=>h('span',{className:'badge '+t},t);
 const rankOf=p=>RANKS.find(x=>p.points>=x[0]);
 const rank=p=>{const r=rankOf(p),e=h('small',{},'◆ '+r[1]);e.style.color=r[2];return e};
 const byTier=(a,b)=>ORDER.indexOf(a[1])-ORDER.indexOf(b[1]);
 const peak=p=>Object.entries(p.tiers).sort(byTier)[0];
-const tags=p=>h('span',{className:'tags'},Object.entries(p.tiers).sort(byTier).map(([m,t])=>h('span',{className:'tag',title:m+' '+t},icon(m),badge(t))));
-const medal=n=>n===1?em('gold'):n===2?em('silver'):n===3?em('bronze'):'#'+n;
+const tags=(p,max=4)=>{const all=Object.entries(p.tiers).sort(byTier);return h('span',{className:'tags'},all.slice(0,max).map(([m,t])=>h('span',{className:'tag',title:m+' '+t},icon(m),badge(t))),all.length>max?h('span',{className:'more',title:all.slice(max).map(([m,t])=>m+' '+t).join(', ')},'+'+(all.length-max)):'')};
+const medal=n=>n<=3?h('span',{className:'medal m'+n},n):'#'+n;
 const ago=t=>{const s=Date.now()/1000-t;return s<3600?Math.max(1,s/60|0)+'m ago':s<86400?(s/3600|0)+'h ago':(s/86400|0)+'d ago'};
 const posOf=p=>D.players.indexOf(p)+1;
 const modePos=(p,m)=>D.players.filter(q=>q.tiers[m]).sort((a,b)=>ORDER.indexOf(a.tiers[m])-ORDER.indexOf(b.tiers[m])||b.points-a.points).indexOf(p)+1;
 const row=(p,n)=>h('button',{className:'row'+(n<=3?' r'+n:''),onclick:()=>profile(p)},h('span',{className:'px num'},medal(n)),head(p,36),h('span',{className:'who'},h('b',{},p.name),rank(p)),h('span',{className:'reg'},p.region),tags(p),h('b',{className:'px gold'},p.points+' pts'));
 function toast(msg){const t=$('toast');t.textContent=msg;t.classList.add('show');clearTimeout(toast.t);toast.t=setTimeout(()=>t.classList.remove('show'),1600)}
 function copy(text,b){navigator.clipboard?.writeText(text).then(()=>{if(b)b.textContent='Copied';toast('Copied!')},()=>{})}
-function burst(x,y,keys,n){if(CALM)return;for(let i=0;i<n;i++){const s=h('span',{className:'fly'},em(keys[i%keys.length])),a=Math.random()*6.28,d=50+Math.random()*90;
-  s.style.cssText=`left:${x}px;top:${y}px;font-size:${14+Math.random()*14}px;--dx:${Math.cos(a)*d}px;--dy:${Math.sin(a)*d-40}px;--r:${Math.random()*360-180}deg`;document.body.append(s);setTimeout(()=>s.remove(),1200)}}
-function open_(wide,...kids){const d=$('card');d.className=wide?'wide':'';d.replaceChildren(...kids,h('button',{className:'btn',onclick:()=>d.close()},'Close'));if(!d.open)d.showModal();const r=d.getBoundingClientRect();burst(r.left+r.width/2,r.top+40,['fire','spark','boom','zap'],10)}
-const modeBtns=go=>h('div',{className:'modes'},['',...D.modes].map(m=>h('button',{className:'btn'+(m===mode?' on':''),onclick:()=>{mode=m;limit=50;go()}},m?icon(m):'',m||'All modes')));
+function burst(x,y,keys,n){if(CALM)return;for(let i=0;i<n;i++){const s=h('span',{className:'fly'},'✦'),a=Math.random()*6.28,d=50+Math.random()*90;
+  s.style.cssText=`color:${['#ff3b4e','#ff7a59','#ffc53d'][i%3]};left:${x}px;top:${y}px;font-size:${14+Math.random()*14}px;--dx:${Math.cos(a)*d}px;--dy:${Math.sin(a)*d-40}px;--r:${Math.random()*360-180}deg`;document.body.append(s);setTimeout(()=>s.remove(),1200)}}
+function open_(wide,...kids){const d=$('card');d.className=wide?'wide':'';d.replaceChildren(...kids,h('button',{className:'btn',onclick:()=>d.close()},'Close'));if(!d.open)d.showModal();const r=d.getBoundingClientRect();burst(r.left+r.width/2,r.top+40,[],10)}
+const modeBtns=go=>h('div',{className:'modes'},['',...D.modes].map(m=>h('button',{className:'btn'+(m===mode?' on':''),onclick:()=>{mode=m;limit=50;go()}},m?icon(m):em('star'),m||'All modes')));
 const box=(a,b,i)=>h('div',{className:'box s'+(i%4)},a,h('b',{className:'px'},b));
 const test=r=>{const p=D.players.find(x=>x.name.toLowerCase()===r.name.toLowerCase());
   return h('button',{className:'row',onclick:()=>p&&profile(p)},icon(r.mode),h('b',{className:'who'},r.name),h('span',{className:'tags'},r.old?[badge(r.old),'→']:'',badge(r.tier),r.mode),h('span',{className:'dim'},[r.region,r.tester&&'tester '+r.tester,ago(r.time)].filter(Boolean).join(' · ')))};
@@ -13867,7 +13931,7 @@ const test=r=>{const p=D.players.find(x=>x.name.toLowerCase()===r.name.toLowerCa
 function podium(){
   const top=D.players.slice(0,3);if(!top.length)return '';
   return h('div',{className:'podium'},[1,0,2].filter(i=>top[i]).map(i=>{const p=top[i];
-    return h('button',{className:'pod p'+(i+1),onclick:()=>profile(p)},h('span',{className:'crown'},i?medal(i+1):em('crown')),fig(p,i===0?'victory':poseOf(p),'pod'),h('b',{},p.name),rank(p),h('span',{className:'px gold'},p.points+' pts'),h('span',{className:'stand px'},'#'+(i+1)))}));
+    return h('button',{className:'pod p'+(i+1),onclick:()=>profile(p)},h('span',{className:'crown'},i?medal(i+1):em('crown','big')),fig(p,i===0?'victory':poseOf(p),'pod'),h('b',{},p.name),rank(p),h('span',{className:'px gold'},p.points+' pts'),h('span',{className:'stand px'},'#'+(i+1)))}));
 }
 function home(){
   const given=D.players.reduce((n,p)=>n+Object.keys(p.tiers).length,0),week=D.recent.filter(r=>Date.now()/1000-r.time<604800).length;
@@ -13929,7 +13993,7 @@ function info(){
 function profile(p){
   let pose=poseOf(p);
   const img=h('img',{alt:p.name+' render'}),stage=h('div',{className:'stage'},img),picks=h('div',{className:'poses'});
-  const show=k=>{pose=k;img.onerror=()=>{img.onerror=null;img.src=`https://mc-heads.net/body/${enc(p.skin)}/300`};img.src=renderUrl(p,k);picks.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k))};
+  const show=k=>{pose=k;let n=0;img.onerror=()=>{const alt=[`https://mc-heads.net/body/${enc(p.skin)}/300`,`https://minotar.net/armor/body/${enc(p.skin)}/300.png`];if(n<alt.length)img.src=alt[n++];else img.onerror=null};img.src=renderUrl(p,k);picks.querySelectorAll('button').forEach(b=>b.classList.toggle('on',b.dataset.k===k))};
   POSES.forEach(([n,k])=>{const b=h('button',{className:'chip',type:'button',onclick:()=>{show(k);Music.blip()}},n);b.dataset.k=k;picks.append(b)});show(pose);
   const pk=peak(p),pos=posOf(p),nextR=[...RANKS].reverse().find(r=>r[0]>p.points),cur=rankOf(p),hist=D.recent.filter(r=>r.name.toLowerCase()===p.name.toLowerCase());
   const real=p.skin.indexOf('MHF_')!==0;
@@ -13953,8 +14017,8 @@ function link(){
 }
 function draw(){
   if(!D)return;const pg=location.hash.split('=')[0].split('/')[0];
-  const view={'#leaderboard':board,'#matches':matches,'#compare':compare,'#info':info}[pg]||home;
-  $('page').replaceChildren(...view().flat().filter(x=>x!==''));
+  const view={'#leaderboard':board,'#matches':matches,'#compare':compare,'#info':info,'#search':searchPage}[pg]||home;
+  $('page').replaceChildren(...view().flat(Infinity).filter(x=>x!==''&&x!==null&&x!==undefined));
   document.querySelectorAll('#nav a').forEach(a=>a.className=a.getAttribute('href')===(view===home?'#home':pg)?'on':'');
 }
 async function load(){
@@ -13965,19 +14029,19 @@ async function load(){
   }catch(e){if(!D)$('page').textContent='Could not load rankings. Retrying shortly.'}
 }
 onhashchange=()=>{if(location.hash.startsWith('#player='))return;draw();scrollTo(0,0)};
-/* live search: suggestions while typing, Enter opens the best match, arrows move */
-const sugg=$('sugg');let sel=-1,hits=[];
-function suggest(){
-  const q=$('find').value.trim().toLowerCase();hits=q&&D?D.players.filter(p=>p.name.toLowerCase().includes(q)).sort((a,b)=>(b.name.toLowerCase().startsWith(q))-(a.name.toLowerCase().startsWith(q))).slice(0,6):[];sel=-1;
-  sugg.replaceChildren(...hits.map(p=>h('button',{onmousedown:e=>{e.preventDefault();pick(p)}},head(p,24),p.name,h('span',{className:'dim'},'#'+posOf(p)+' · '+p.points+' pts'))));
-  sugg.style.display=hits.length?'block':'none';
-  if(['#leaderboard','#matches'].includes(location.hash.split('/')[0]))draw();
+/* search opens its own page with every matching player */
+const matchesFor=q=>{q=q.trim().toLowerCase();return q&&D?D.players.filter(p=>p.name.toLowerCase().includes(q)).sort((a,b)=>(b.name.toLowerCase().startsWith(q))-(a.name.toLowerCase().startsWith(q))||b.points-a.points):[]};
+const resCard=p=>h('button',{className:'row res r'+Math.min(posOf(p),4),onclick:()=>profile(p)},head(p,56),h('span',{className:'who'},h('b',{},p.name),rank(p),h('small',{className:'dim'},'#'+posOf(p)+' overall · '+p.points+' pts')),h('span',{className:'reg'},p.region),tags(p,99));
+function searchPage(){
+  const q0=decodeURIComponent(location.hash.split('=')[1]||''),out=h('div'),info=h('p',{className:'dim'});
+  const input=h('input',{placeholder:'Search players',value:q0,autocomplete:'off'});
+  const fill=()=>{const q=input.value,list=matchesFor(q);info.textContent=q.trim()?list.length+' player'+(list.length===1?'':'s')+' found for "'+q.trim()+'". Click one to see every tier.':'Type a name to search.';
+    out.replaceChildren(...(list.length?list.map(resCard):[h('p',{},q.trim()?'Nobody with that name is ranked yet.':'')]))};
+  input.oninput=fill;fill();setTimeout(()=>{if(!q0)input.focus()},0);
+  return [h('h2',{},'Search players'),h('div',{className:'bigsearch'},input),info,out];
 }
-function pick(p){sugg.style.display='none';$('find').value='';$('find').blur();profile(p)}
-$('find').oninput=suggest;
-$('find').onblur=()=>setTimeout(()=>sugg.style.display='none',120);
-$('find').onkeydown=e=>{if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();sel=(sel+(e.key==='ArrowDown'?1:-1)+hits.length)%Math.max(1,hits.length);[...sugg.children].forEach((c,i)=>c.classList.toggle('on',i===sel))}
-  else if(e.key==='Enter'&&hits.length)pick(hits[Math.max(0,sel)]);else if(e.key==='Escape'){$('find').value='';suggest()}};
+$('sform').onsubmit=e=>{e.preventDefault();const q=$('find').value.trim();if(!q)return;$('find').value='';$('find').blur();location.hash='search='+enc(q)};
+$('find').oninput=()=>{if(['#leaderboard','#matches'].includes(location.hash.split('/')[0]))draw()};
 addEventListener('keydown',e=>{if(e.key==='/'&&!/INPUT|SELECT|TEXTAREA/.test(document.activeElement.tagName)){e.preventDefault();$('find').focus()}});
 $('musbtn').replaceChildren(em('off'));
 
@@ -14026,15 +14090,53 @@ if(wantMusic){ // browsers only allow sound after a tap, so music starts on your
 }
 document.addEventListener('visibilitychange',()=>{if(document.hidden&&Music.on){Music.stop();Music._resume=true}else if(Music._resume){Music._resume=false;Music.start()}});
 
-/* ---------- Background: rising embers ---------- */
+/* ---------- Background: living red scene (aurora glow, scrolling grid floor, embers, light streaks, mouse parallax) ---------- */
 (function(){
-  const c=$('sky'),x=c.getContext('2d'),COL=['#ff3b4e','#ff7a59','#ffc53d','#ffffff'];let W,H,P=[];
-  function size(){W=c.width=innerWidth;H=c.height=innerHeight;P=Array.from({length:Math.min(80,W/16|0)},(_,i)=>({x:Math.random()*W,y:Math.random()*H,s:2+(Math.random()*3|0),t:Math.random()*6,v:.2+Math.random()*.6,c:COL[i%4]}))}
-  function frame(){x.clearRect(0,0,W,H);
-    for(const p of P){p.t+=.04;x.globalAlpha=.25+.55*Math.abs(Math.sin(p.t));x.fillStyle=p.c;x.fillRect(p.x,p.y,p.s,p.s);
-      if(!CALM){p.y-=p.v;p.x+=Math.sin(p.t)*.4;if(p.y<-10){p.y=H+10;p.x=Math.random()*W}}}
-    x.globalAlpha=1;if(!CALM)requestAnimationFrame(frame)}
-  size();addEventListener('resize',()=>{size();if(CALM)frame()});frame();
+  const c=$('sky'),x=c.getContext('2d');let W,H,DPR,embers=[],streaks=[],t=0,mx=0,my=0,tx=0,ty=0,last=0;
+  const BLOBS=[[.18,.22,.55,'255,59,78',.34,.00011,.00013],[.82,.18,.5,'255,122,89',.26,.00009,.00015],[.55,.78,.6,'170,20,60',.38,.00012,.0001],[.1,.85,.45,'255,197,61',.14,.00014,.00011],[.9,.7,.42,'140,30,150',.18,.0001,.00012]];
+  const COL=['255,59,78','255,122,89','255,197,61','255,255,255'];
+  const rnd=(a,b)=>a+Math.random()*(b-a);
+  function size(){DPR=Math.min(devicePixelRatio||1,1.5);W=innerWidth;H=innerHeight;c.width=W*DPR;c.height=H*DPR;x.setTransform(DPR,0,0,DPR,0,0);
+    embers=Array.from({length:Math.min(110,W/11|0)},()=>mk(true))}
+  function mk(init){const z=rnd(.3,1);return{x:rnd(0,W),y:init?rnd(0,H):H+20,z,s:1+z*3,v:.25+z*.9,ph:rnd(0,6.28),c:COL[Math.random()*4|0],a:rnd(.4,1)}}
+  function streak(){streaks.push({x:rnd(-.1,1)*W,y:-40,l:rnd(120,260),v:rnd(6,11),life:0})}
+  function frame(ts){
+    const dt=Math.min(40,ts-last||16);last=ts;t+=dt;tx+=(mx-tx)*.04;ty+=(my-ty)*.04;
+    x.globalCompositeOperation='source-over';
+    const g=x.createLinearGradient(0,0,0,H);g.addColorStop(0,'#1a060b');g.addColorStop(.55,'#12050a');g.addColorStop(1,'#0b0307');x.fillStyle=g;x.fillRect(0,0,W,H);
+    /* aurora blobs drifting on slow orbits */
+    x.globalCompositeOperation='lighter';
+    for(const [bx,by,br,col,al,sx,sy] of BLOBS){
+      const cx=(bx+Math.sin(t*sx*6+bx*9)*.12)*W+tx*30,cy=(by+Math.cos(t*sy*6+by*7)*.1)*H+ty*30,r=br*Math.max(W,H)*(.9+.12*Math.sin(t*sx*9+by*5));
+      const rg=x.createRadialGradient(cx,cy,0,cx,cy,r);rg.addColorStop(0,`rgba(${col},${al})`);rg.addColorStop(.5,`rgba(${col},${al*.35})`);rg.addColorStop(1,`rgba(${col},0)`);x.fillStyle=rg;x.fillRect(0,0,W,H)}
+    /* glowing grid floor in perspective */
+    x.globalCompositeOperation='lighter';
+    const hz=H*.62,fl=H-hz,vx=W/2+tx*60;
+    x.lineWidth=1;
+    for(let i=-14;i<=14;i++){const gx=vx+i*W*.09*1.0,a=.16*(1-Math.abs(i)/16);x.strokeStyle=`rgba(255,70,90,${a})`;x.beginPath();x.moveTo(vx+i*14,hz);x.lineTo(gx+i*W*.09*2.2,H);x.stroke()}
+    const off=(t*.00035)%1;
+    for(let k=0;k<12;k++){const p=((k+off)/12),y=hz+fl*p*p,a=.05+.2*p*p;x.strokeStyle=`rgba(255,90,70,${a})`;x.beginPath();x.moveTo(0,y);x.lineTo(W,y);x.stroke()}
+    const hg=x.createLinearGradient(0,hz-60,0,hz+60);hg.addColorStop(0,'rgba(255,59,78,0)');hg.addColorStop(.5,'rgba(255,90,70,.16)');hg.addColorStop(1,'rgba(255,59,78,0)');x.fillStyle=hg;x.fillRect(0,hz-60,W,120);
+    /* embers with soft glow */
+    for(const p of embers){
+      p.ph+=.03;p.y-=p.v*(dt/16);p.x+=Math.sin(p.ph)*.5*p.z+(tx*p.z*.6);
+      if(p.y<-20){Object.assign(p,mk(false))}
+      const f=p.a*(.5+.5*Math.sin(p.ph*1.7)),r=p.s*3.4;
+      const rg=x.createRadialGradient(p.x,p.y,0,p.x,p.y,r);rg.addColorStop(0,`rgba(${p.c},${.9*f})`);rg.addColorStop(1,`rgba(${p.c},0)`);x.fillStyle=rg;x.fillRect(p.x-r,p.y-r,r*2,r*2);
+      x.fillStyle=`rgba(255,255,255,${.7*f})`;x.fillRect(p.x-p.s/4,p.y-p.s/4,p.s/2,p.s/2)}
+    /* light streaks */
+    if(Math.random()<.012&&streaks.length<3)streak();
+    for(let i=streaks.length-1;i>=0;i--){const s=streaks[i];s.x+=s.v*.7*(dt/16);s.y+=s.v*(dt/16);s.life++;
+      const lg=x.createLinearGradient(s.x,s.y,s.x-s.l*.7,s.y-s.l);lg.addColorStop(0,'rgba(255,200,120,.8)');lg.addColorStop(1,'rgba(255,59,78,0)');x.strokeStyle=lg;x.lineWidth=2;x.beginPath();x.moveTo(s.x,s.y);x.lineTo(s.x-s.l*.7,s.y-s.l);x.stroke();
+      if(s.y>H+s.l)streaks.splice(i,1)}
+    /* vignette keeps text readable */
+    x.globalCompositeOperation='source-over';
+    const vg=x.createRadialGradient(W/2,H*.45,Math.min(W,H)*.35,W/2,H*.5,Math.max(W,H)*.85);vg.addColorStop(0,'rgba(10,2,5,0)');vg.addColorStop(1,'rgba(8,2,4,.72)');x.fillStyle=vg;x.fillRect(0,0,W,H);
+    if(!CALM&&!document.hidden)requestAnimationFrame(frame)}
+  size();addEventListener('resize',()=>{size();if(CALM)frame(0)});
+  addEventListener('pointermove',e=>{mx=e.clientX/W-.5;my=e.clientY/H-.5},{passive:true});
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden&&!CALM)requestAnimationFrame(frame)});
+  requestAnimationFrame(frame);
 })();
 if(!CALM&&matchMedia('(hover:hover)').matches){let last=0;addEventListener('pointermove',e=>{const n=Date.now();if(n-last<70)return;last=n;
   const s=h('span',{className:'spark'},['✦','✧','·'][Math.random()*3|0]);s.style.cssText=`left:${e.clientX+6}px;top:${e.clientY+6}px;color:${['#ff3b4e','#ff7a59','#ffc53d'][Math.random()*3|0]};font-size:${10+Math.random()*10}px`;document.body.append(s);setTimeout(()=>s.remove(),700)})}

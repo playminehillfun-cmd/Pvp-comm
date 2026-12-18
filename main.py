@@ -7651,13 +7651,16 @@ def plain_log(embed: discord.Embed) -> discord.Embed:
 
 
 # ---------------- Duel arenas (permanent 1v1 to 5v5 panels) ----------------
+# Flow: pick a gamemode (dropdown) and a side -> when both teams are full the OTHER team gets a challenge
+# -> any member accepts (private match channel) or declines (challengers pick another gamemode) -> both teams confirm the winner.
+# Every duel message is a picture card like the waitlist. Only the tier result shows the 3D player render.
 DUEL_MODES = ("5v5", "4v4", "3v3", "2v2", "1v1")
 DUEL_COLOR = 0xE5533D
 ARENA_LOCKS: dict = {}
-
-
-def duel_slots(ids: list, size: int) -> str:
-    return "\n".join(f"> \u25C6 <@{ids[n]}>" if n < len(ids) else "> \u25C7 *Waiting...*" for n in range(size))
+DUEL_DRAW_LOCKS: dict = {}
+DUEL_ANSWER_TIME = 900  # seconds a challenge waits for an answer
+TEAM_RGB = {"red": (255, 96, 76), "blue": (84, 150, 255)}
+DUEL_TONES = {"gold": (255, 196, 46), "red": (255, 82, 82), "green": (96, 214, 128), "grey": (176, 160, 160)}
 
 
 def duel_kit(kit: str) -> str:
@@ -7679,31 +7682,285 @@ def team_button_emoji(team: str, guild: Optional[discord.Guild] = None) -> disco
     return discord.PartialEmoji.from_str(team_mark(team, guild))
 
 
-def arena_embed(guild: discord.Guild, data: dict) -> discord.Embed:
+def duel_other(team: str) -> str:
+    return "blue" if team == "red" else "red"
+
+
+def duel_kits(guild: discord.Guild) -> list:
+    """The gamemodes of the tier system, used by the dropdowns."""
+    return list(tier_cfg(guild.id).get("modes") or ["Sword"])[:25]
+
+
+def duel_ign(guild: discord.Guild, user_id: int) -> str:
+    return tier_data(guild.id, "users").get(str(user_id), {}).get("ign") or ""
+
+
+def duel_name(guild: discord.Guild, user_id: int) -> str:
+    member = guild.get_member(int(user_id))
+    return duel_ign(guild, user_id) or (member.display_name if member else "Player")
+
+
+def duel_files(png: Optional[bytes]) -> list:
+    """A fresh File list for send() / edit(attachments=...). Empty when the picture could not be drawn."""
+    return [discord.File(io.BytesIO(png), filename="duel.png")] if png else []
+
+
+def duel_declined_text(data: dict) -> str:
+    return ", ".join(f"{d['kit']} ({d['team'].title()})" for d in data.get("declined", []))
+
+
+def duel_kit_select(guild: discord.Guild, custom_id: str, picked: Optional[str] = None, skip=()) -> Optional[discord.ui.Select]:
+    kits = [k for k in duel_kits(guild) if k not in skip]
+    if not kits:
+        return None
+    return discord.ui.Select(placeholder="Select gamemode", custom_id=custom_id, options=[
+        discord.SelectOption(label=k[:100], value=k, emoji=tier_icon(k), default=(k == picked)) for k in kits])
+
+
+def render_duel_png(info: dict) -> bytes:
+    """The 1200x600 duel card: status, mode, gamemode, a big word on the right and the two teams (with faces or only names)."""
+    from PIL import Image, ImageChops, ImageDraw, ImageFilter
+    W, H, ACCENT, DIM, LIGHT = 1200, 600, (255, 196, 46), (190, 164, 160), (255, 244, 232)
+    corner = Image.new("RGB", (2, 2), (120, 20, 34))  # red top left, blue bottom right
+    corner.putpixel((1, 1), (18, 44, 128))
+    corner.putpixel((1, 0), (46, 22, 80))
+    corner.putpixel((0, 1), (46, 22, 80))
+    card = corner.resize((W, H), getattr(Image, "Resampling", Image).BILINEAR)
+    glow = Image.new("RGB", (W, H), (0, 0, 0))
+    ImageDraw.Draw(glow).ellipse((-240, -280, 520, 340), fill=(170, 30, 44))
+    ImageDraw.Draw(glow).ellipse((700, 360, 1340, 800), fill=(30, 80, 190))
+    card = ImageChops.add(card, glow.filter(ImageFilter.GaussianBlur(150)).point(lambda v: v * 0.5))
+    d = ImageDraw.Draw(card)
+
+    def text(xy, value, size, fill, anchor="la"):
+        d.text(xy, value, font=_card_font(size), fill=fill, anchor=anchor)
+
+    def width(value, size):
+        return d.textlength(value, font=_card_font(size))
+
+    def clip(value, size, room):
+        if width(value, size) <= room:
+            return value
+        while value and width(value + "\u2026", size) > room:
+            value = value[:-1]
+        return value + "\u2026"
+
+    tone = info["tone"]
+    label = info["pill"]
+    pill_w = int(width(label, 20)) + 66
+    d.rounded_rectangle((56, 50, 56 + pill_w, 84), radius=17, fill=tuple(c // 6 + 22 for c in tone))
+    d.ellipse((72, 62, 82, 72), fill=tone)
+    text((94, 67), label, 20, tone, "lm")
+
+    size = 96
+    while width(info["title"], size) > 600 and size > 40:
+        size -= 4
+    text((52, 92), info["title"], size, LIGHT)
+    text((56, 214), "GAMEMODE", 16, DIM)
+    kit = clip(info["kit"], 40, 520)
+    text((56, 238), kit, 40, ACCENT)
+    icon = info.get("icon")
+    if icon:
+        try:
+            pic = Image.open(io.BytesIO(base64.b64decode(icon))).convert("RGBA").resize((44, 44), Image.NEAREST)
+            x = int(56 + width(kit, 40) + 18)
+            if x + 44 <= 660:
+                card.paste(pic, (x, 240), pic)
+        except Exception:
+            pass
+
+    big_size = 84
+    while width(info["big"], big_size) > 440 and big_size > 28:
+        big_size -= 4
+    text((1152, 130), info["big"], big_size, tone, "rm")
+    text((1152, 198), clip(info["caption"], 20, 480), 20, DIM, "rm")
+
+    size_slots = info["size"]
+    faces = info["faces"]
+    for team, x0 in (("red", 48), ("blue", 630)):
+        mark = info["marks"].get(team, "normal")
+        color = TEAM_RGB[team]
+        outline, line = (ACCENT, 5) if mark == "win" else ((96, 64, 64), 2) if mark == "lose" else (color, 3)
+        d.rounded_rectangle((x0, 300, x0 + 522, 562), radius=22, fill=(14, 14, 28), outline=outline, width=line)
+        text((x0 + 24, 326), info["labels"][team], 22, ACCENT if mark == "win" else color, "lm")
+        if info.get("counts"):
+            text((x0 + 498, 326), f"{len(info['teams'][team])}/{size_slots}", 22, DIM, "rm")
+        players = info["teams"][team]
+        for n in range(size_slots):
+            y = 354 + n * 41
+            if n < len(players):
+                name, skin = players[n]
+                room = 440
+                left = x0 + 24
+                if faces:
+                    card.paste(_card_face(skin, 32), (left, y))
+                    left += 46
+                    room -= 46
+                else:
+                    d.ellipse((left, y + 11, left + 12, y + 23), fill=ACCENT if mark == "win" else color)
+                    left += 28
+                    room -= 28
+                text((left, y + 16), clip(name, 24, room), 24, LIGHT, "lm")
+            else:
+                d.ellipse((x0 + 24, y + 8, x0 + 48, y + 32), outline=(110, 84, 84), width=2)
+                text((x0 + 62, y + 16), "Waiting...", 22, (130, 106, 106), "lm")
+
+    d.ellipse((574, 405, 626, 457), fill=(20, 18, 40), outline=ACCENT, width=3)
+    text((600, 431), "VS", 22, ACCENT, "mm")
+    text((56, 582), TIER_BRAND, 16, DIM, "lm")
+    if info.get("note"):
+        text((1152, 582), clip(info["note"], 16, 780), 16, DIM, "rm")
+
+    mask = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, W - 1, H - 1), radius=28, fill=255)
+    card = card.convert("RGBA")
+    card.putalpha(mask)
+    out = io.BytesIO()
+    card.save(out, "PNG")
+    return out.getvalue()
+
+
+async def duel_png(guild: discord.Guild, data: dict, state: str, kit: Optional[str] = None,
+                   winner: Optional[str] = None, faces: bool = True) -> Optional[bytes]:
+    """PNG of one duel message (lobby, pending, declined, match, result...). None when Pillow is missing.
+    faces=False draws names only: the duel result never shows player renders."""
     size = int(data["mode"][0])
+    ids = {team: list(data[team]) for team in ("red", "blue")}
+    everyone = ids["red"] + ids["blue"]
+    skins: dict = {}
+    if faces and everyone:
+        found = await asyncio.gather(*(tier_skin(duel_ign(guild, u), int(u), guild.id) for u in everyone),
+                                     return_exceptions=True)
+        skins = {u: (s if isinstance(s, bytes) else None) for u, s in zip(everyone, found)}
+    teams = {team: [(duel_name(guild, u), skins.get(u)) for u in ids[team]] for team in ids}
+    kit_name = kit or "Not picked yet"
+    joined = len(everyone)
+    challenger = (data.get("team") or "red").upper()
+    foe = duel_other(data.get("team") or "red").upper()
+    labels, marks, counts = {"red": "RED TEAM", "blue": "BLUE TEAM"}, {}, False
+    if state == "lobby":
+        left = size * 2 - joined
+        pill = f"OPEN \u00B7 {left} SPOT{'S' if left != 1 else ''} LEFT" if left else "LOBBY FULL \u00B7 PICK A GAMEMODE"
+        tone, big = DUEL_TONES["gold"], f"{joined}/{size * 2}"
+        caption, counts = ("PLAYERS IN THE LOBBY" if kit else "PICK A GAMEMODE AND A SIDE"), True
+    elif state == "pending":
+        pill, tone, big = f"CHALLENGE \u00B7 {foe} MUST ANSWER", DUEL_TONES["gold"], "VS"
+        caption = f"{challenger} PICKED {kit_name.upper()}"
+    elif state == "declined":
+        pill, tone, big = f"DECLINED BY {foe}", DUEL_TONES["red"], "DECLINED"
+        caption = f"{challenger} MUST PICK ANOTHER GAMEMODE"
+    elif state in ("match", "accepted"):
+        pill, tone, big = "MATCH LIVE", DUEL_TONES["green"], "LIVE"
+        caption = "BOTH TEAMS CONFIRM THE WINNER"
+    elif state == "result":
+        lose = duel_other(winner or "red")
+        pill, tone, big = "CONFIRMED RESULT", DUEL_TONES["gold"], "VICTORY"
+        caption = f"{(winner or 'red').upper()} TEAM WINS"
+        labels = {winner or "red": f"VICTORS \u00B7 {(winner or 'red').upper()}", lose: f"DEFEATED \u00B7 {lose.upper()}"}
+        marks = {winner or "red": "win", lose: "lose"}
+    else:  # cancelled, expired
+        pill, tone, big = ("EXPIRED" if state == "expired" else "CANCELLED"), DUEL_TONES["grey"], "CLOSED"
+        caption = "NO MATCH WAS PLAYED"
+    declined = duel_declined_text(data)
+    info = {"title": f"{data['mode'].upper()} DUEL", "kit": kit_name, "pill": pill, "tone": tone, "big": big,
+            "caption": caption, "size": size, "teams": teams, "faces": faces, "labels": labels, "marks": marks,
+            "counts": counts, "note": f"Declined: {declined}" if declined else "",
+            "icon": TIER_PNG.get(TIER_ICON_OF.get(tier_slug(kit or ""), ("",))[0]) if kit else None}
+    try:
+        return await asyncio.get_running_loop().run_in_executor(None, render_duel_png, info)
+    except ImportError:
+        return None
+    except Exception as error:
+        print(f"Duel card {state}: {error!r}")
+        return None
+
+
+def duel_card_layout(title: str, body: str, has_image: bool, rows=(), footer: str = "",
+                     color: int = DUEL_COLOR, above: str = "") -> discord.ui.LayoutView:
+    """One duel message: title, text, the picture, buttons/dropdowns and a small footer in a single container."""
+    card = discord.ui.Container(accent_colour=discord.Colour(color))
+    if above:
+        card.add_item(discord.ui.TextDisplay(fit(above, 1000)))
+    card.add_item(discord.ui.TextDisplay(fit(f"{title}\n{body}".strip(), 3000)))
+    if has_image:
+        card.add_item(image_gallery("attachment://duel.png"))
+    for row in rows:
+        if row:
+            card.add_item(discord.ui.ActionRow(*row))
+    if footer:
+        card.add_item(discord.ui.Separator())
+        card.add_item(discord.ui.TextDisplay(fit(footer, 500)))
+    layout = discord.ui.LayoutView(timeout=None)
+    layout.add_item(card)
+    return layout
+
+
+def duel_slots(ids: list, size: int) -> str:
+    return "\n".join(f"> \u25C6 <@{ids[n]}>" if n < len(ids) else "> \u25C7 *Waiting...*" for n in range(size))
+
+
+# ---- the arena panel ----
+async def arena_parts(guild: discord.Guild, data: dict) -> tuple:
+    """(layout, files) of the permanent panel for the current lobby."""
+    size, arrow = int(data["mode"][0]), blue_arrow()
+    pick = data.get("pick")
+    kit = pick["kit"] if pick else None
     joined = len(data["red"]) + len(data["blue"])
+    png = await duel_png(guild, data, "lobby", kit=kit)
     bar = "\u25B0" * joined + "\u25B1" * (size * 2 - joined)
-    embed = BareEmbed(color=DUEL_COLOR, description=(
-        f"# {tier_icon('Sword')} {data['mode']} DUEL ARENA\n*Pick a side. Prove yourself.*\n\n"
-        f"**Kit** {blue_arrow()} {duel_kit(data.get('kit', 'Any'))}\n**Lobby** {blue_arrow()} `{bar}` **{joined}/{size * 2}**\n\u200b"))
-    for team in ("red", "blue"):  # emoji goes in the value: custom emojis do not always show in field names
-        embed.add_field(name="\u200b", value=f"{team_mark(team, guild)} **{team.upper()} TEAM**\n" + duel_slots(data[team], size),
-                        inline=True)
-    embed.add_field(name="\u200b", value=f"-# Join a team {blue_arrow()} private match channel {blue_arrow()} both teams confirm the winner",
-                    inline=False)
-    if guild.icon:
-        embed.set_thumbnail(url=guild.icon.url)
-    embed.set_footer(text=f"{guild.name} \u2022 Matches started: {data.get('played', 0)}")
-    return embed
+    body = (f"**Gamemode** {arrow} {duel_kit(kit) if kit else '*Not picked yet*'}\n"
+            f"**Lobby** {arrow} `{bar}` **{joined}/{size * 2}**")
+    if pick:
+        body += (f"\n-# Picked by <@{pick['by']}> \u2022 {duel_other(pick['team']).title()} team gets the challenge "
+                 "when both teams are full")
+    if not png:
+        body += "\n\n" + "\n\n".join(f"{team_mark(t, guild)} **{t.upper()} TEAM**\n{duel_slots(data[t], size)}" for t in ("red", "blue"))
+    buttons = [discord.ui.Button(label="Join Red", custom_id="x:arena:red", style=discord.ButtonStyle.danger,
+                                 emoji=team_button_emoji("red", guild)),
+               discord.ui.Button(label="Join Blue", custom_id="x:arena:blue", style=discord.ButtonStyle.primary,
+                                 emoji=team_button_emoji("blue", guild)),
+               discord.ui.Button(label="Leave", custom_id="x:arena:leave", style=discord.ButtonStyle.secondary)]
+    layout = duel_card_layout(
+        f"# {tier_icon(kit or 'Sword')} {data['mode']} DUEL ARENA\n*Pick a gamemode, join a side and prove yourself.*", body,
+        bool(png), rows=[[duel_kit_select(guild, "x:arena:kit", kit)], buttons], footer=(
+            f"-# Pick gamemode {arrow} other team accepts or declines {arrow} private match channel {arrow} "
+            f"both teams confirm the winner \u2022 {guild.name} \u2022 Matches started: {data.get('played', 0)}"))
+    return layout, duel_files(png)
 
 
-def arena_view(guild: Optional[discord.Guild] = None) -> discord.ui.View:
-    return panel_view(
-        discord.ui.Button(label="Join Red", custom_id="x:arena:red", style=discord.ButtonStyle.danger,
-                          emoji=team_button_emoji("red", guild)),
-        discord.ui.Button(label="Join Blue", custom_id="x:arena:blue", style=discord.ButtonStyle.primary,
-                          emoji=team_button_emoji("blue", guild)),
-        discord.ui.Button(label="Leave", custom_id="x:arena:leave", style=discord.ButtonStyle.secondary))
+async def arena_post(channel: discord.TextChannel, data: dict):
+    layout, files = await arena_parts(channel.guild, data)
+    message = await channel.send(view=layout, files=files, allowed_mentions=NO_PINGS)
+    save_panel(message, "arena", data)
+
+
+async def arena_redraw(guild: discord.Guild, message_id: int, interaction: Optional[discord.Interaction] = None):
+    """Draws the newest saved lobby on the panel. Panels from the older (embed) version are posted again as picture cards."""
+    async with DUEL_DRAW_LOCKS.setdefault(message_id, asyncio.Lock()):  # the newest lobby always wins
+        saved = load_panel(message_id)
+        if not saved:
+            return
+        layout, files = await arena_parts(guild, saved[1])
+        try:
+            if interaction:
+                await interaction.edit_original_response(view=layout, attachments=files)
+            else:
+                channel = guild.get_channel(saved[2])
+                if channel:
+                    await channel.get_partial_message(message_id).edit(view=layout, attachments=files)
+        except discord.HTTPException as error:
+            if error.status != 400:
+                raise
+            channel = guild.get_channel(saved[2])
+            if not channel:
+                return
+            run_sql("DELETE FROM panels WHERE message_id=?", message_id)  # the row goes first, so it is not posted twice
+            try:
+                await channel.get_partial_message(message_id).delete()
+            except discord.HTTPException:
+                pass
+            async with ARENA_LOCKS.setdefault(guild.id, asyncio.Lock()):
+                await arena_post(channel, saved[1])
 
 
 def duel_in_match(guild: discord.Guild, user_id: int) -> Optional[int]:
@@ -7714,50 +7971,230 @@ def duel_in_match(guild: discord.Guild, user_id: int) -> Optional[int]:
     return None
 
 
+def duel_busy(guild: discord.Guild, user_id: int) -> Optional[str]:
+    """Link to the running duel or the open challenge of this player, if any."""
+    running = duel_in_match(guild, user_id)
+    if running:
+        return f"<#{running}>"
+    for key, challenge in (get_setting(guild.id, "duel_challenges") or {}).items():
+        if user_id in challenge["red"] + challenge["blue"] and time.time() - challenge.get("time", 0) < DUEL_ANSWER_TIME:
+            return f"https://discord.com/channels/{guild.id}/{challenge['channel']}/{key}"
+    return None
+
+
 @panel_handler("arena")
 async def arena_buttons(interaction, action, data):
     user, guild = interaction.user, interaction.guild
     size = int(data["mode"][0])
-    if action in ("red", "blue"):
-        running = duel_in_match(guild, user.id)
-        if running:
-            return await say(interaction, f"Finish your current duel first: <#{running}>")
-        if user.id in data[action]:
-            return await say(interaction, "You are already in that team.")
-        if len(data[action]) >= size:
-            return await say(interaction, "That team is full.")
-    elif user.id not in data["red"] + data["blue"]:
-        return await say(interaction, "You are not in a team.")
-    for team in ("red", "blue"):
-        if user.id in data[team]:
-            data[team].remove(user.id)
-    if action in ("red", "blue"):
-        data[action].append(user.id)
-    match = None
-    if len(data["red"]) == size and len(data["blue"]) == size:
-        match = {"mode": data["mode"], "kit": data.get("kit", "Any"), "red": data["red"], "blue": data["blue"],
-                 "referee": data.get("referee"), "results": data.get("results"), "category": data.get("category")}
-        data.update(red=[], blue=[], played=data.get("played", 0) + 1)  # the panel is free for the next match
+    if action == "kit":
+        team = next((t for t in ("red", "blue") if user.id in data[t]), None)
+        values = (interaction.data or {}).get("values") or [""]
+        if not team:
+            return await say(interaction, "Join a team first, then pick the gamemode.")
+        if values[0] not in duel_kits(guild):
+            return await say(interaction, "That gamemode is not available.")
+        data["pick"] = {"kit": values[0], "team": team, "by": user.id}
+    else:
+        if action in ("red", "blue"):
+            running = duel_busy(guild, user.id)
+            if running:
+                return await say(interaction, f"Finish your current duel first: {running}")
+            if user.id in data[action]:
+                return await say(interaction, "You are already in that team.")
+            if len(data[action]) >= size:
+                return await say(interaction, "That team is full.")
+        elif user.id not in data["red"] + data["blue"]:
+            return await say(interaction, "You are not in a team.")
+        for team in ("red", "blue"):
+            if user.id in data[team]:
+                data[team].remove(user.id)
+        if action in ("red", "blue"):
+            data[action].append(user.id)
+        pick = data.get("pick")
+        if pick and pick["by"] == user.id:  # the gamemode follows the player who picked it
+            if action == "leave":
+                data.pop("pick")
+            else:
+                pick["team"] = action
+    challenge = None
+    if len(data["red"]) == size and len(data["blue"]) == size and data.get("pick"):
+        pick = data.pop("pick")
+        challenge = {"mode": data["mode"], "kit": pick["kit"], "team": pick["team"], "by": pick["by"],
+                     "red": data["red"], "blue": data["blue"], "declined": [], "state": "pending",
+                     "referee": data.get("referee"), "results": data.get("results"), "category": data.get("category"),
+                     "panel": interaction.message.id, "channel": interaction.channel_id, "time": int(time.time())}
+        data.update(red=[], blue=[])  # the panel is free for the next lobby
     update_panel(interaction.message.id, data)  # saved before any await, so two clicks cannot overwrite each other
-    await interaction.response.edit_message(embed=arena_embed(guild, data), view=arena_view(guild))
-    if match:
+    await interaction.response.defer()
+    await arena_redraw(guild, interaction.message.id, interaction)
+    if challenge:
+        try:
+            await duel_challenge_post(guild, interaction.channel, challenge)
+            await say(interaction, f"Challenge sent to the {duel_other(challenge['team']).title()} team.")
+        except discord.HTTPException as error:
+            print(f"Duel challenge: {error!r}")
+            saved = load_panel(interaction.message.id)
+            if saved and not (saved[1]["red"] or saved[1]["blue"]):  # give the teams back
+                saved[1].update(red=challenge["red"], blue=challenge["blue"], pick={
+                    "kit": challenge["kit"], "team": challenge["team"], "by": challenge["by"]})
+                update_panel(interaction.message.id, saved[1])
+                await arena_redraw(guild, interaction.message.id)
+            await say(interaction, "I could not post the challenge. I need to send messages and attach files there.")
+
+
+# ---- the challenge: the other team accepts or declines ----
+def duel_challenge_layout(guild: discord.Guild, ch: dict, has_image: bool, state: Optional[str] = None) -> discord.ui.LayoutView:
+    state = state or ch["state"]
+    team, arrow = ch["team"], blue_arrow()
+    foe = duel_other(team)
+    names = lambda t: " ".join(f"<@{u}>" for u in ch[t])  # noqa: E731
+    cancel = discord.ui.Button(label="Cancel Duel", custom_id="duelc:cancel", style=discord.ButtonStyle.secondary)
+    color, rows = DUEL_COLOR, []
+    if state == "pending":
+        title = f"# {tier_icon(ch['kit'])} {ch['mode']} DUEL CHALLENGE"
+        body = (f"{team_mark(team, guild)} **{team.upper()} TEAM** picked {duel_kit(ch['kit'])}\n"
+                f"{team_mark(foe, guild)} **{foe.upper()} TEAM**: {names(foe)}\n"
+                f"Any member of the {foe} team can **accept** or **decline**.")
+        rows = [[discord.ui.Button(label="Accept", custom_id="duelc:accept", style=discord.ButtonStyle.success),
+                 discord.ui.Button(label="Decline", custom_id="duelc:decline", style=discord.ButtonStyle.danger), cancel]]
+    elif state == "declined":
+        last = ch["declined"][-1]
+        title = f"# {team_mark(foe, guild)} {foe.upper()} TEAM DECLINED"
+        body = (f"{duel_kit(last['kit'])} was declined by <@{last['by']}>.\n"
+                f"{team_mark(team, guild)} {names(team)}\n**Select another gamemode** or cancel the duel.")
+        select = duel_kit_select(guild, "duelc:kit", skip={d["kit"] for d in ch["declined"]})
+        rows, color = [[select] if select else [], [cancel]], 0xFF5252
+    else:  # accepted, cancelled, expired
+        title = f"# {tier_icon(ch['kit'])} {ch['mode']} DUEL"
+        body = ch.get("closed", "")
+        color = 0x60D680 if state == "accepted" else 0x8C8484
+    return duel_card_layout(title, body, has_image, rows=rows, color=color,
+                            footer=f"-# {guild.name} {arrow} the other team has {DUEL_ANSWER_TIME // 60} minutes to answer"
+                            if state == "pending" else "")
+
+
+async def duel_challenge_post(guild: discord.Guild, channel, ch: dict):
+    png = await duel_png(guild, ch, "pending", kit=ch["kit"])
+    foe = duel_other(ch["team"])
+    message = await channel.send(view=duel_challenge_layout(guild, ch, bool(png)), files=duel_files(png),
+                                 allowed_mentions=discord.AllowedMentions(users=[discord.Object(u) for u in ch[foe]]))
+    challenges = get_setting(guild.id, "duel_challenges") or {}
+    challenges[str(message.id)] = ch
+    set_setting(guild.id, "duel_challenges", challenges)
+
+
+async def duel_challenge_show(interaction: discord.Interaction, ch: dict, state: Optional[str] = None):
+    """Draws the challenge message again (after the interaction was deferred)."""
+    state = state or ch["state"]
+    png = await duel_png(interaction.guild, ch, state if state != "pending" else "pending", kit=ch["kit"])
+    await interaction.edit_original_response(view=duel_challenge_layout(interaction.guild, ch, bool(png), state),
+                                             attachments=duel_files(png))
+
+
+async def duel_post_result(channel, title: str, body: str, png: Optional[bytes], color: int = 0xFFC53D):
+    layout = duel_card_layout(title, body, bool(png), color=color,
+                              footer=f"-# <t:{int(time.time())}:f>")
+    try:
+        await channel.send(view=layout, files=duel_files(png), allowed_mentions=NO_PINGS)
+    except discord.HTTPException as error:
+        print(f"Duel result: {error!r}")
+
+
+@bot.listen("on_interaction")
+async def duel_challenge_router(interaction: discord.Interaction):
+    custom_id = (interaction.data or {}).get("custom_id", "")
+    if interaction.type != discord.InteractionType.component or not custom_id.startswith("duelc:") or not interaction.guild:
+        return
+    guild, user, key = interaction.guild, interaction.user, str(interaction.message.id)
+    action = custom_id.split(":")[1]
+    challenges = get_setting(guild.id, "duel_challenges") or {}
+    ch = challenges.get(key)
+    if not ch:
+        return await say(interaction, "This challenge is already closed.")
+    team = ch["team"]
+    foe = duel_other(team)
+    staff = user.guild_permissions.manage_guild or any(r.id == ch.get("referee") for r in user.roles)
+
+    if time.time() - ch.get("time", 0) > DUEL_ANSWER_TIME:  # nobody answered
+        challenges.pop(key)
+        set_setting(guild.id, "duel_challenges", challenges)
+        ch.update(state="expired", closed="Nobody answered in time, so the challenge was closed.")
+        await interaction.response.defer()
+        return await duel_challenge_show(interaction, ch, "expired")
+
+    if action in ("accept", "decline"):
+        if ch["state"] != "pending":
+            return await say(interaction, "Wait for the challenge to be sent again.")
+        if user.id not in ch[foe]:
+            return await say(interaction, f"Only members of the {foe} team can answer this.")
+        if action == "decline":
+            ch["declined"].append({"kit": ch["kit"], "team": foe, "by": user.id})
+            ch.update(state="declined", time=int(time.time()))
+            set_setting(guild.id, "duel_challenges", challenges)
+            await interaction.response.defer()
+            await duel_challenge_show(interaction, ch)
+            channel = guild.get_channel(ch.get("results") or 0)
+            if channel:  # shown in the duel results too
+                png = await duel_png(guild, ch, "declined", kit=ch["kit"], faces=False)
+                await duel_post_result(channel, f"# {team_mark(foe, guild)} {foe.upper()} TEAM DECLINED",
+                                       f"**{ch['mode']} Duel** \u2022 {duel_kit(ch['kit'])}\nDeclined by <@{user.id}>. "
+                                       f"{team.title()} team must pick another gamemode.", png, 0xFF5252)
+            return
+        # accept: the match channel is made, the challenge is gone
+        challenges.pop(key)
+        set_setting(guild.id, "duel_challenges", challenges)
+        await interaction.response.defer()
+        match = {k: ch[k] for k in ("mode", "kit", "red", "blue", "referee", "results", "category", "declined")}
         try:
             channel = await duel_ticket(guild, match, interaction.message)
-            await say(interaction, f"Teams are full. Your match channel: {channel.mention}")
         except discord.HTTPException as error:
             print(f"Duel ticket: {error!r}")
-            saved = load_panel(interaction.message.id)
-            if saved and not (saved[1]["red"] or saved[1]["blue"]):  # give the teams back, without the last click
-                data = saved[1]
-                data.update(red=[u for u in match["red"] if u != user.id],
-                            blue=[u for u in match["blue"] if u != user.id], played=max(0, data.get("played", 1) - 1))
-                update_panel(interaction.message.id, data)
-                await interaction.message.edit(embed=arena_embed(guild, data), view=arena_view(guild))
-            await say(interaction, "I could not create the match channel. I need Manage Channels.")
+            challenges = get_setting(guild.id, "duel_challenges") or {}
+            challenges[key] = ch  # keep it open, someone can try again
+            set_setting(guild.id, "duel_challenges", challenges)
+            return await say(interaction, "I could not create the match channel. I need Manage Channels.")
+        ch.update(state="accepted", closed=f"Accepted by <@{user.id}>.\nYour match channel: {channel.mention}")
+        await duel_challenge_show(interaction, ch, "accepted")
+        saved = load_panel(ch["panel"])
+        if saved:
+            saved[1]["played"] = saved[1].get("played", 0) + 1
+            update_panel(ch["panel"], saved[1])
+            try:
+                await arena_redraw(guild, ch["panel"])
+            except discord.HTTPException as error:
+                print(f"Arena redraw: {error!r}")
+        return
+
+    if action == "kit":
+        if ch["state"] != "declined":
+            return await say(interaction, "The other team has not answered yet.")
+        if user.id not in ch[team]:
+            return await say(interaction, f"Only members of the {team} team can pick the gamemode.")
+        kit = ((interaction.data or {}).get("values") or [""])[0]
+        if kit not in duel_kits(guild) or kit in {d["kit"] for d in ch["declined"]}:
+            return await say(interaction, "Pick a gamemode that was not declined yet.")
+        ch.update(kit=kit, by=user.id, state="pending", time=int(time.time()))
+        set_setting(guild.id, "duel_challenges", challenges)
+        await interaction.response.defer()
+        await duel_challenge_show(interaction, ch)
+        await interaction.followup.send(
+            f"{' '.join(f'<@{u}>' for u in ch[foe])} **{team.title()} team** picked **{kit}**. Accept or decline above.",
+            allowed_mentions=discord.AllowedMentions(users=[discord.Object(u) for u in ch[foe]]))
+        return
+
+    if action == "cancel":
+        if user.id not in ch[team] and not staff:
+            return await say(interaction, "Only the challengers or a referee can cancel this.")
+        challenges.pop(key)
+        set_setting(guild.id, "duel_challenges", challenges)
+        ch.update(state="cancelled", closed=f"Cancelled by {user.mention}.")
+        await interaction.response.defer()
+        await duel_challenge_show(interaction, ch, "cancelled")
 
 
+# ---- the match channel ----
 async def duel_ticket(guild: discord.Guild, data: dict, panel: discord.Message):
-    """Private channel for a full duel; both teams confirm who won."""
+    """Private channel for an accepted duel; both teams confirm who won."""
     see = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
     rules = {guild.default_role: discord.PermissionOverwrite(view_channel=False), guild.me: see}
     referee = guild.get_role(data.get("referee") or 0)
@@ -7767,12 +8204,12 @@ async def duel_ticket(guild: discord.Guild, data: dict, panel: discord.Message):
     category = guild.get_channel(data.get("category") or 0) or panel.channel.category
     channel = await guild.create_text_channel(f"duel-{data['mode']}-{str(discord.utils.time_snowflake(discord.utils.utcnow()))[-4:]}",
                                               overwrites=rules, category=category)
-    ticket = {"data": data, "channel": panel.channel.id, "votes": {}}
+    png = await duel_png(guild, data, "match", kit=data["kit"])
+    ticket = {"data": data, "channel": panel.channel.id, "votes": {}, "v2": True, "image": bool(png)}
     tickets = get_setting(guild.id, "duel_tickets") or {}
     tickets[str(channel.id)] = ticket
     set_setting(guild.id, "duel_tickets", tickets)
-    pings = " ".join(f"<@{u}>" for u in data["red"] + data["blue"]) + (f" {referee.mention}" if referee else "")
-    await channel.send(pings, embed=duel_ticket_embed(ticket, guild), view=duel_ticket_view(guild),
+    await channel.send(view=duel_ticket_layout(ticket, guild), files=duel_files(png),
                        allowed_mentions=discord.AllowedMentions(users=True, roles=True))
     return channel
 
@@ -7780,6 +8217,22 @@ async def duel_ticket(guild: discord.Guild, data: dict, panel: discord.Message):
 DUEL_VOTES = {"red": "Red Team won", "blue": "Blue Team won", "cancel": "Cancel the duel"}
 
 
+def duel_ticket_layout(ticket: dict, guild: discord.Guild, buttons: bool = True) -> discord.ui.LayoutView:
+    data, votes = ticket["data"], ticket.get("votes", {})
+    referee = guild.get_role(data.get("referee") or 0)
+    pings = " ".join(f"<@{u}>" for u in data["red"] + data["blue"]) + (f" {referee.mention}" if referee else "")
+    body = (f"**Gamemode** {blue_arrow()} {duel_kit(data['kit'])}\nWhen the fight ends, **both teams** press the same button.\n"
+            + "\n".join(f"**{t.title()} vote:** `{DUEL_VOTES.get(votes.get(t), 'Waiting')}`" for t in ("red", "blue")))
+    rows = [[discord.ui.Button(label="Red Won", custom_id="duelt:red", style=discord.ButtonStyle.danger,
+                               emoji=team_button_emoji("red", guild)),
+             discord.ui.Button(label="Blue Won", custom_id="duelt:blue", style=discord.ButtonStyle.primary,
+                               emoji=team_button_emoji("blue", guild)),
+             discord.ui.Button(label="Cancel Duel", custom_id="duelt:cancel", style=discord.ButtonStyle.secondary)]] if buttons else []
+    return duel_card_layout(f"# {tier_icon(data['kit'])} {data['mode']} MATCH", body, ticket.get("image", False),
+                            rows=rows, above=pings)
+
+
+# the older embed version of the match message (matches that were already running)
 def duel_ticket_embed(ticket: dict, guild: Optional[discord.Guild] = None) -> discord.Embed:
     data, votes = ticket["data"], ticket.get("votes", {})
     embed = BareEmbed(color=DUEL_COLOR, description=(
@@ -7801,26 +8254,29 @@ def duel_ticket_view(guild: Optional[discord.Guild] = None) -> discord.ui.View:
                       discord.ui.Button(label="Cancel Duel", custom_id="duelt:cancel", style=discord.ButtonStyle.secondary))
 
 
+def duel_ticket_edit(ticket: dict, guild: discord.Guild, buttons: bool = True) -> dict:
+    """kwargs for edit_message: a picture card for new matches, the old embed for matches that were already running."""
+    if ticket.get("v2"):
+        return {"view": duel_ticket_layout(ticket, guild, buttons)}
+    return {"embed": duel_ticket_embed(ticket, guild), "view": duel_ticket_view(guild) if buttons else None}
+
+
 async def duel_finish(guild: discord.Guild, ticket: dict, winner: str, confirmed: str):
+    """The duel result: a picture card with names only. The player render is only used in the tier result."""
     data = ticket["data"]
     channel = guild.get_channel(data.get("results") or 0) or guild.get_channel(ticket["channel"])
     if not channel:
         return
-    lose = "blue" if winner == "red" else "red"
-    embed = BareEmbed(color=0xFFC53D, description=(
-        f"# {team_mark(winner, guild)} {winner.upper()} TEAM WINS\n**{data['mode']} Duel** \u2022 {duel_kit(data['kit'])}\n\u200b"))
-    embed.add_field(name="\U0001F451 VICTORS", value="\n".join(f"> <@{u}>" for u in data[winner]), inline=True)
-    embed.add_field(name="\u2694\uFE0F DEFEATED", value="\n".join(f"> <@{u}>" for u in data[lose]), inline=True)
-    embed.add_field(name="\u200b", value=f"-# Confirmed by {confirmed}", inline=False)
-    star = data[winner][0]
-    linked = tier_data(guild.id, "users").get(str(star), {})
-    thumb, png = await tier_thumb(linked.get("ign") or "", linked.get("account") or "", star, guild.id)
-    embed.set_thumbnail(url=thumb)
-    embed.timestamp = datetime.now(timezone.utc)
-    try:
-        await channel.send(embed=embed, allowed_mentions=NO_PINGS, **skin_file(png))
-    except discord.HTTPException as error:
-        print(f"Duel result: {error!r}")
+    lose = duel_other(winner)
+    png = await duel_png(guild, data, "result", kit=data["kit"], winner=winner, faces=False)
+    body = (f"**{data['mode']} Duel** \u2022 {duel_kit(data['kit'])}\n\n"
+            f"\U0001F451 **VICTORS**\n" + "\n".join(f"> <@{u}>" for u in data[winner])
+            + "\n\n\u2694\uFE0F **DEFEATED**\n" + "\n".join(f"> <@{u}>" for u in data[lose]))
+    if data.get("declined"):
+        body += "\n\n**Declined before:** " + ", ".join(
+            f"{duel_kit(d['kit'])} by {d['team'].title()} team" for d in data["declined"])
+    body += f"\n\n-# Confirmed by {confirmed}"
+    await duel_post_result(channel, f"# {team_mark(winner, guild)} {winner.upper()} TEAM WINS", body, png)
 
 
 @bot.listen("on_interaction")
@@ -7850,7 +8306,7 @@ async def duel_ticket_router(interaction: discord.Interaction):
         agreed, confirmed = True, user.mention
     if not agreed:
         set_setting(guild.id, "duel_tickets", tickets)
-        await interaction.response.edit_message(embed=duel_ticket_embed(ticket, guild), view=duel_ticket_view(guild))
+        await interaction.response.edit_message(**duel_ticket_edit(ticket, guild))
         if len(votes) == 2:
             referee = guild.get_role(referee_id or 0)
             await interaction.followup.send(
@@ -7859,16 +8315,12 @@ async def duel_ticket_router(interaction: discord.Interaction):
         return
     tickets.pop(key)
     set_setting(guild.id, "duel_tickets", tickets)
-    await interaction.response.edit_message(embed=duel_ticket_embed(ticket, guild), view=None)
+    await interaction.response.edit_message(**duel_ticket_edit(ticket, guild, buttons=False))
     await interaction.followup.send("Duel cancelled." if choice == "cancel" else f"{DUEL_VOTES[choice]}. Closing in 10 seconds.")
     if choice != "cancel":
         await duel_finish(guild, ticket, choice, confirmed)
     await asyncio.sleep(10)
     await interaction.channel.delete()
-
-
-async def arena_post(channel: discord.TextChannel, data: dict):
-    await post_panel(channel, "arena", data, arena_embed(channel.guild, data), arena_view(channel.guild))
 
 
 async def arena_remove(channel: discord.TextChannel, mode: str) -> int:
@@ -7931,16 +8383,14 @@ def arena_commands(mode: str):
     @group.command(name="duel", description=f"Drop the permanent {mode} duel panel")
     @commands.has_guild_permissions(manage_guild=True)
     @app_commands.describe(channel="Where the panel goes", referee="Role that can decide a match",
-                           results="Channel for match results", category="Category for match channels",
-                           kit="Kit or game mode shown on the panel")
+                           results="Channel for match results", category="Category for match channels")
     async def post(ctx: commands.Context, channel: discord.TextChannel, referee: Optional[discord.Role] = None,
-                   results: Optional[discord.TextChannel] = None, category: Optional[discord.CategoryChannel] = None,
-                   *, kit: str = "Any"):
+                   results: Optional[discord.TextChannel] = None, category: Optional[discord.CategoryChannel] = None):
         if not can_post(channel):
             return await ctx.send(st("I cannot post embeds in that channel."), ephemeral=True)
         if ctx.interaction:
             await ctx.defer(ephemeral=True)
-        data = {"mode": mode, "kit": kit.replace("`", "")[:60], "red": [], "blue": [], "played": 0,
+        data = {"mode": mode, "red": [], "blue": [], "played": 0,
                 "referee": referee.id if referee else None, "results": results.id if results else None,
                 "category": category.id if category else None}
         async with ARENA_LOCKS.setdefault(ctx.guild.id, asyncio.Lock()):
@@ -9267,63 +9717,16 @@ async def show_quests(ctx: commands.Context, kind: str):
     await send_menu(ctx, view, quest_embed(ctx.author, kind))
 
 
-@bot.hybrid_group(name="quest", fallback="daily", description="Quests that pay coins", invoke_without_command=True)
-@app_commands.guild_only()
-@commands.guild_only()
-async def quest_group(ctx: commands.Context):
-    await show_quests(ctx, "day")
 
 
-@quest_group.command(name="weekly", description="Your weekly quests")
-@commands.guild_only()
-async def quest_weekly(ctx: commands.Context):
-    await show_quests(ctx, "week")
 
 
-@quest_group.command(name="achievements", description="Lifetime goals with big rewards")
-@commands.guild_only()
-async def quest_achievements(ctx: commands.Context):
-    await show_quests(ctx, "all")
 
 
-@quest_group.command(name="claim", description="Claim every finished quest")
-@commands.guild_only()
-async def quest_claim(ctx: commands.Context):
-    await ctx.send(st(claim_quests(ctx.guild.id, ctx.author.id)))
 
 
-@quest_group.command(name="reroll", description="Swap one daily quest (once a day, costs coins)")
-@app_commands.describe(number="Which daily quest: 1, 2 or 3")
-@commands.guild_only()
-async def quest_reroll(ctx: commands.Context, number: int):
-    guild_id, user_id, period = ctx.guild.id, ctx.author.id, quest_period("day")
-    ids = assigned_quests(guild_id, user_id, "day")
-    if not 1 <= number <= len(ids):
-        return await ctx.send(st(f"Choose a quest number from 1 to {len(ids)}."), ephemeral=True)
-    old = ids[number - 1]
-    if quest_claimed(guild_id, user_id, period, old):
-        return await ctx.send(st("That quest is already claimed."), ephemeral=True)
-    if run_sql("SELECT 1 FROM quest_rerolls WHERE guild_id=? AND user_id=? AND period=?", guild_id, user_id, period):
-        return await ctx.send(st("You already used your reroll today."), ephemeral=True)
-    wallet(guild_id, user_id)
-    if not take_coins(guild_id, user_id, REROLL_COST):
-        return await ctx.send(st(no_coins_text(REROLL_COST)), ephemeral=True)
-    choices = [q for q in DAILY_QUESTS if q not in ids and not quest_claimed(guild_id, user_id, period, q)]
-    new = random.choice(choices)
-    run_sql("INSERT INTO quest_rerolls VALUES (?, ?, ?)", guild_id, user_id, period)
-    run_sql("UPDATE quest_assigned SET quest=? WHERE guild_id=? AND user_id=? AND period=? AND quest=?",
-            new, guild_id, user_id, period, old)
-    await ctx.send(st(f"New quest: **{DAILY_QUESTS[new][3]}** (cost {REROLL_COST} coins)."))
 
 
-@quest_group.command(name="top", description="Members who finished the most quests")
-@commands.guild_only()
-async def quest_top(ctx: commands.Context):
-    rows = run_sql("SELECT user_id, COUNT(*) AS total FROM quest_claims WHERE guild_id=? GROUP BY user_id "
-                   "ORDER BY total DESC LIMIT 10", ctx.guild.id)
-    lines = [f"**{n}.** <@{user}> {total} quests" for n, (user, total) in enumerate(rows, 1)]
-    await ctx.send(embed=game_card("Quest Leaderboard", "\n".join(lines) or "Nobody has finished a quest yet.", "crown"),
-                   allowed_mentions=NO_PINGS)
 
 
 # ---------------- Economy ----------------
@@ -9399,196 +9802,34 @@ def cooldown_embed(member: discord.Member) -> discord.Embed:
     return simple_card("Economy", f"{member.mention}\n" + "\n".join(lines), "sponsor")
 
 
-@bot.hybrid_group(name="eco", fallback="cooldowns", description="Jobs, loot, bank and more", invoke_without_command=True)
-@app_commands.guild_only()
-@commands.guild_only()
-async def eco_group(ctx: commands.Context):
-    await ctx.send(embed=cooldown_embed(ctx.author), allowed_mentions=NO_PINGS)
 
 
-@eco_group.command(name="work", description="Work a shift for coins")
-@commands.guild_only()
-async def eco_work(ctx: commands.Context):
-    if await on_cooldown(ctx, "work"):
-        return
-    start_cooldown(ctx.guild.id, ctx.author.id, "work")
-    pay = random.randint(40, 90)
-    add_coins(ctx.guild.id, ctx.author.id, pay)
-    quest_event(ctx.guild.id, ctx.author.id, work=1, earn=pay)
-    await eco_card(ctx, "Work", f"{ctx.author.mention} {random.choice(JOBS)} and earned **{pay}** coins.", ni("work", "staff"))
 
 
-@eco_group.command(name="fish", description="Catch fish to sell")
-@commands.guild_only()
-async def eco_fish(ctx: commands.Context):
-    await gather(ctx, "fish", "caught a", "TADAA")
 
 
-@eco_group.command(name="mine", description="Dig up ores to sell")
-@commands.guild_only()
-async def eco_mine(ctx: commands.Context):
-    await gather(ctx, "mine", "dug up", "gears")
 
 
-@eco_group.command(name="hunt", description="Hunt monsters for drops")
-@commands.guild_only()
-async def eco_hunt(ctx: commands.Context):
-    await gather(ctx, "hunt", "came back with a", "bughunter")
 
 
-@eco_group.command(name="beg", description="Ask strangers for spare coins")
-@commands.guild_only()
-async def eco_beg(ctx: commands.Context):
-    if await on_cooldown(ctx, "beg"):
-        return
-    start_cooldown(ctx.guild.id, ctx.author.id, "beg")
-    got = random.choice([0, 0, random.randint(1, 20), random.randint(1, 20), random.randint(1, 20)])
-    if got:
-        add_coins(ctx.guild.id, ctx.author.id, got)
-        quest_event(ctx.guild.id, ctx.author.id, earn=got)
-    text = f"A kind traveller gave you **{got}** coins." if got else "Everyone walked past. You got nothing."
-    await eco_card(ctx, "Beg", text, "sponsor")
 
 
-@eco_group.command(name="crime", description="Risky job: big reward or a fine")
-@commands.guild_only()
-async def eco_crime(ctx: commands.Context):
-    if await on_cooldown(ctx, "crime"):
-        return
-    start_cooldown(ctx.guild.id, ctx.author.id, "crime")
-    coins = wallet(ctx.guild.id, ctx.author.id)[0]
-    if random.random() < 0.55:
-        got = random.randint(80, 200)
-        add_coins(ctx.guild.id, ctx.author.id, got)
-        quest_event(ctx.guild.id, ctx.author.id, earn=got)
-        text = f"The plan worked. You got **{got}** coins."
-    else:
-        fine = min(coins, random.randint(50, 120))
-        if fine:
-            take_coins(ctx.guild.id, ctx.author.id, fine)
-        text = f"You were caught and paid a fine of **{fine}** coins."
-    await eco_card(ctx, "Crime", text, "security")
 
 
-@eco_group.command(name="rob", description="Try to take coins from a member's wallet")
-@commands.guild_only()
-async def eco_rob(ctx: commands.Context, member: discord.Member):
-    guild_id, user_id = ctx.guild.id, ctx.author.id
-    if (get_setting(guild_id, "robbing") or {}).get("off"):
-        return await ctx.send(st("Robbing is turned off in this server."), ephemeral=True)
-    if member.bot or member == ctx.author:
-        return await ctx.send(st("Choose another member who is not a bot."), ephemeral=True)
-    if await on_cooldown(ctx, "rob"):
-        return
-    theirs = wallet(guild_id, member.id)[0]
-    if theirs < 100:
-        return await ctx.send(st("That member has less than 100 coins in their wallet."), ephemeral=True)
-    if wallet(guild_id, user_id)[0] < 100:
-        return await ctx.send(st("You need at least 100 coins in your wallet to try."), ephemeral=True)
-    start_cooldown(guild_id, user_id, "rob")
-    if random.random() < 0.4:
-        stolen = max(1, int(theirs * random.uniform(0.1, 0.3)))
-        take_coins(guild_id, member.id, stolen)
-        add_coins(guild_id, user_id, stolen)
-        text = f"{ctx.author.mention} took **{stolen}** coins from {member.mention}!"
-    else:
-        take_coins(guild_id, user_id, 50)
-        add_coins(guild_id, member.id, 50)
-        text = f"{ctx.author.mention} was caught and paid {member.mention} **50** coins."
-    await eco_card(ctx, "Robbery", text + "\nCoins in the bank are always safe.", "zbat")
 
 
-@eco_group.command(name="robbing", description="Admin: turn robbing on or off")
-@app_commands.choices(state=[app_commands.Choice(name="On", value="on"), app_commands.Choice(name="Off", value="off")])
-@commands.has_guild_permissions(manage_guild=True)
-@commands.guild_only()
-async def eco_robbing(ctx: commands.Context, state: str):
-    state = state.lower()
-    if state not in ("on", "off"):
-        return await ctx.send(st("Choose on or off."), ephemeral=True)
-    set_setting(ctx.guild.id, "robbing", {"off": state == "off"})
-    await ctx.send(st(f"Robbing is now **{state}**."))
 
 
-@eco_group.command(name="pay", description="Give some of your coins to a member")
-@commands.guild_only()
-async def eco_pay(ctx: commands.Context, member: discord.Member, amount: int):
-    if member.bot or member == ctx.author:
-        return await ctx.send(st("Choose another member who is not a bot."), ephemeral=True)
-    if amount < 1 or amount > 1_000_000_000:
-        return await ctx.send(st("Enter an amount of at least 1 coin."), ephemeral=True)
-    wallet(ctx.guild.id, ctx.author.id)
-    if not take_coins(ctx.guild.id, ctx.author.id, amount):
-        return await ctx.send(st("You do not have enough coins."), ephemeral=True)
-    add_coins(ctx.guild.id, member.id, amount)
-    await ctx.send(st(f"{ctx.author.mention} paid {member.mention} **{amount}** coins."), allowed_mentions=NO_PINGS)
 
 
-@eco_group.command(name="deposit", description="Move coins into the bank")
-@app_commands.describe(amount="A number, or all")
-@commands.guild_only()
-async def eco_deposit(ctx: commands.Context, amount: str):
-    guild_id, user_id = ctx.guild.id, ctx.author.id
-    value = parse_amount(amount, wallet(guild_id, user_id)[0])
-    if value is None or not take_coins(guild_id, user_id, value):
-        return await ctx.send(st("Enter a number you have in your wallet, or all."), ephemeral=True)
-    bank_balance(guild_id, user_id)
-    run_sql("UPDATE bank SET coins=coins+? WHERE guild_id=? AND user_id=?", value, guild_id, user_id)
-    await ctx.send(st(f"Deposited **{value}** coins. Bank: **{bank_balance(guild_id, user_id)}**."))
 
 
-@eco_group.command(name="withdraw", description="Take coins out of the bank")
-@app_commands.describe(amount="A number, or all")
-@commands.guild_only()
-async def eco_withdraw(ctx: commands.Context, amount: str):
-    guild_id, user_id = ctx.guild.id, ctx.author.id
-    value = parse_amount(amount, bank_balance(guild_id, user_id))
-    cursor = db.execute("UPDATE bank SET coins=coins-? WHERE guild_id=? AND user_id=? AND coins>=?",
-                        (value or 0, guild_id, user_id, value or 0))
-    db.commit()
-    if value is None or not cursor.rowcount:
-        return await ctx.send(st("Enter a number you have in the bank, or all."), ephemeral=True)
-    add_coins(guild_id, user_id, value)
-    await ctx.send(st(f"Withdrew **{value}** coins. Wallet: **{wallet(guild_id, user_id)[0]}**."))
 
 
-@eco_group.command(name="bank", description="Show wallet and bank coins")
-@commands.guild_only()
-async def eco_bank(ctx: commands.Context, member: Optional[discord.Member] = None):
-    member = member or ctx.author
-    pocket, saved = wallet(ctx.guild.id, member.id)[0], bank_balance(ctx.guild.id, member.id)
-    await eco_card(ctx, "Bank", f"{member.mention}\n**Wallet:** {pocket}\n**Bank:** {saved}\n**Total:** {pocket + saved}",
-                   ni("bank", "sponsor"))
 
 
-@eco_group.command(name="bag", description="Show loot you have not sold yet")
-@commands.guild_only()
-async def eco_bag(ctx: commands.Context, member: Optional[discord.Member] = None):
-    member = member or ctx.author
-    rows = run_sql("SELECT item, qty FROM loot WHERE guild_id=? AND user_id=? ORDER BY item", ctx.guild.id, member.id)
-    lines = [f"**{item}** x{qty} ({LOOT_PRICES.get(item, 0) * qty} coins)" for item, qty in rows]
-    total = sum(LOOT_PRICES.get(item, 0) * qty for item, qty in rows)
-    text = "\n".join(lines) + f"\n\nTotal value: **{total}** coins" if lines else "The bag is empty."
-    await eco_card(ctx, "Loot Bag", f"{member.mention}\n{text}", "giftbox")
 
 
-@eco_group.command(name="sell", description="Sell your loot")
-@app_commands.describe(item="Loot name. Leave empty to sell everything")
-@commands.guild_only()
-async def eco_sell(ctx: commands.Context, *, item: Optional[str] = None):
-    guild_id, user_id = ctx.guild.id, ctx.author.id
-    rows = run_sql("SELECT item, qty FROM loot WHERE guild_id=? AND user_id=?", guild_id, user_id)
-    if item and item.strip().lower() != "all":
-        rows = [r for r in rows if r[0].lower() == item.strip().lower()]
-    if not rows:
-        return await ctx.send(st("You have nothing like that to sell."), ephemeral=True)
-    count, total = 0, 0
-    for name, qty in rows:
-        run_sql("DELETE FROM loot WHERE guild_id=? AND user_id=? AND item=?", guild_id, user_id, name)
-        count, total = count + qty, total + LOOT_PRICES.get(name, 0) * qty
-    add_coins(guild_id, user_id, total)
-    quest_event(guild_id, user_id, sell=count, earn=total)
-    await ctx.send(st(f"You sold {count} item(s) for **{total}** coins."))
 
 
 async def change_coins(ctx: commands.Context, member: discord.Member, amount: int, giving: bool):
@@ -9604,18 +9845,8 @@ async def change_coins(ctx: commands.Context, member: discord.Member, amount: in
                    allowed_mentions=NO_PINGS)
 
 
-@eco_group.command(name="give", description="Admin: add coins to a member")
-@commands.has_guild_permissions(manage_guild=True)
-@commands.guild_only()
-async def eco_give(ctx: commands.Context, member: discord.Member, amount: int):
-    await change_coins(ctx, member, amount, True)
 
 
-@eco_group.command(name="take", description="Admin: remove coins from a member")
-@commands.has_guild_permissions(manage_guild=True)
-@commands.guild_only()
-async def eco_take(ctx: commands.Context, member: discord.Member, amount: int):
-    await change_coins(ctx, member, amount, False)
 
 
 # ---------------- New games ----------------
@@ -14448,17 +14679,7 @@ HELP_PAGES = {
         ("role-menu", "", "Role dropdown"), ("color-roles", "", "Color roles"), ("reaction-roles", "", "Reaction roles"),
         ("verify-panel", "", "Verification"), ("rules-panel", "", "Rules"), ("apply-panel", "", "Applications")]),
     "Economy": ("\U0001FA99", [
-        ("profile", "[@user]", "Profile"), ("inventory", "[@user]", "Items"), ("shop", "", "Server shop"),
-        ("eco", "", "Your cooldowns"), ("eco work", "", "Work for coins"), ("eco fish", "", "Catch fish"),
-        ("eco mine", "", "Mine ores"), ("eco hunt", "", "Hunt monsters"), ("eco beg", "", "Beg for coins"),
-        ("eco crime", "", "Risk for reward"), ("eco rob", "<@user>", "Rob a wallet"), ("eco bag", "[@user]", "Your loot"),
-        ("eco sell", "[item]", "Sell loot"), ("eco bank", "[@user]", "Bank balance"), ("eco deposit", "<amount|all>", "Save coins"),
-        ("eco withdraw", "<amount|all>", "Take coins out"), ("eco pay", "<@user> <amount>", "Send coins"),
-        ("eco give", "<@user> <amount>", "Admin: add coins"), ("eco take", "<@user> <amount>", "Admin: remove coins"),
-        ("eco robbing", "<on|off>", "Admin: allow robbing")]),
-    "Quests": ("\U0001F4DC", [
-        ("quest", "", "Daily quests"), ("quest weekly", "", "Weekly quests"), ("quest achievements", "", "Lifetime goals"),
-        ("quest claim", "", "Collect rewards"), ("quest reroll", "<1-3>", "Swap a daily quest"), ("quest top", "", "Quest leaders")]),
+        ("profile", "[@user]", "Profile"), ("inventory", "[@user]", "Items"), ("shop", "", "Server shop")]),
     "Triggers": ("\u26A1", [
         ("trigger", "", "List triggers"), ("trigger add", "<trigger> | <response>", "Add auto reply (sent as a card)"),
         ("trigger edit", "<trigger> | <response>", "Change reply"), ("trigger remove", "<phrase>", "Delete"),
@@ -14538,13 +14759,7 @@ HELP_ICONS = {
     "tictactoe": "roleplay", "trivia": "bughunter", "hangman": "roleplay", "guess": "bughunter", "blackjack": "sponsor",
     "slots": "sponsor", "gamble": "sponsor", "daily": "giftbox", "balance": "sponsor", "leaderboard": "crown",
     "highlow": "sponsor", "dice": "roleplay", "mathrace": "bughunter",
-    **{f"eco {n}": i for n, i in (
-        ("work", "staff"), ("fish", "TADAA"), ("mine", "gears"), ("hunt", "bughunter"), ("beg", "sponsor"),
-        ("crime", "security"), ("rob", "zbat"), ("bag", "giftbox"), ("sell", "sponsor"), ("bank", "sponsor"),
-        ("deposit", "limit"), ("withdraw", "transfer"), ("pay", "partners"), ("give", "limit"), ("take", "disabled"),
-        ("robbing", "security"))},
-    "eco": "white_time", "quest": "page", "quest weekly": "page", "quest achievements": "crown", "quest claim": "giftbox",
-    "quest reroll": "transfer", "quest top": "crown", "trigger": "page", "trigger add": "limit", "trigger edit": "rename",
+    "trigger": "page", "trigger add": "limit", "trigger edit": "rename",
     "trigger remove": "white_trash", "trigger info": "page", "trigger mode": "gears", "trigger toggle": "Enabled",
     "trigger clear": "white_trash", "afk": "white_time", "calc": "developer", "timestamp": "white_time",
     "firstmessage": "page", "channelinfo": "page", "botinfo": "automod",
@@ -14573,7 +14788,7 @@ PAGE_ICONS = {
     "Greet": "greet", "Setup": "developer", "AI": "automod",
     "Mod Tools": "moderation", "Games": "TADAA",
     "Community": "friends", "Utility": "gears", "Panels": "reactionrole", "Economy": "vip", "Music": "music",
-    "Quests": "TADAA", "Triggers": "automod", "Tools": "developer", "Owner": "crown", "Antinuke": "security", "DM": "greet",
+    "Triggers": "automod", "Tools": "developer", "Owner": "crown", "Antinuke": "security", "DM": "greet",
     "Server Tools": "gears", "Server Setup": "gears", "Auto Roles": "reactionrole",
 }
 HELP_FOOTER = "All commands also work with /\nMade by @shivamnvrdie.exe"
@@ -14589,7 +14804,7 @@ CATEGORY_INFO = {
     "Fun": "Jokes, ratings and small fun commands", "Games": "Play games with friends", "Greet": "Welcome, leave and boost messages",
     "Setup": "Server setup menus", "AI": "Chat and image AI",
     "Community": "Polls, suggestions and events", "Utility": "Handy tools", "Panels": "Roles, verify and rules panels",
-    "Economy": "Coins, shop and bank", "Quests": "Daily and weekly quests", "Triggers": "Type this, get that reply",
+    "Economy": "Profile, items and shop", "Triggers": "Type this, get that reply",
     "Tools": "Extra bot tools", "Music": "Play songs in voice", "Server Setup": "Levels, birthdays, stickies and stats",
     "Auto Roles": "Roles for new members", "Antinuke": "Raid and nuke protection", "DM": "Direct message tools",
     "Owner": "Bot owner commands", "Server Tools": "Server information and management",
@@ -14748,13 +14963,13 @@ HELP_MODULES = [
     ("Duels", "duels", "\u2694\uFE0F", "Permanent 1v1 to 5v5 duel panels", ["Duels"]),
     ("Antinuke", "antinuke", "\U0001F6E1️", "Raid and nuke protection", ["Antinuke"]),
     ("Moderation", "moderation", "\U0001F528", "Ban, kick, mute, warn, purge and lockdown", ["Moderation", "Mod Tools"]),
-    ("Automations", "automations", "⚡", "Triggers, quests and auto replies", ["Triggers", "Quests"]),
+    ("Automations", "automations", "⚡", "Triggers and auto replies", ["Triggers"]),
     ("Auto Roles", "autoroles", "\U0001F3AD", "Roles for new members and temp roles", ["Auto Roles"]),
     ("Fun", "fun", "\U0001F389", "Jokes, ratings and small fun commands", ["Fun"]),
     ("Games", "games", "\U0001F3AE", "Play games with friends", ["Games"]),
     ("General", "general", "\U0001F4CC", "Help, ping, info and handy tools", ["General", "Utility"]),
     ("Community", "community", "\U0001F381", "Polls, suggestions, events and giveaways", ["Community"]),
-    ("Economy", "economy", "\U0001FA99", "Coins, shop, bank and work", ["Economy"]),
+    ("Economy", "economy", "\U0001FA99", "Profile, items and the server shop", ["Economy"]),
     ("Tickets", "tickets", "\U0001F3AB", "Support panel and ticket tools", ["Tickets"]),
     ("Music", "music", "\U0001F3B5", "Play songs in voice", ["Music"]),
     ("Panels", "panels", "\U0001F4CB", "Roles, verify and rules panels", ["Panels"]),

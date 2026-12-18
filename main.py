@@ -7920,11 +7920,9 @@ async def arena_parts(guild: discord.Guild, data: dict) -> tuple:
                discord.ui.Button(label="Join Blue", custom_id="x:arena:blue", style=discord.ButtonStyle.primary,
                                  emoji=team_button_emoji("blue", guild)),
                discord.ui.Button(label="Leave", custom_id="x:arena:leave", style=discord.ButtonStyle.secondary)]
-    layout = duel_card_layout(
-        f"# {tier_icon(kit or 'Sword')} {data['mode']} DUEL ARENA\n*Pick a gamemode, join a side and prove yourself.*", body,
-        bool(png), rows=[[duel_kit_select(guild, "x:arena:kit", kit)], buttons], footer=(
-            f"-# Pick gamemode {arrow} other team accepts or declines {arrow} private match channel {arrow} "
-            f"both teams confirm the winner \u2022 {guild.name} \u2022 Matches started: {data.get('played', 0)}"))
+    texts = duel_msg_texts(guild, data["mode"], icon=tier_icon(kit or "Sword"), played=data.get("played", 0))
+    layout = duel_card_layout(f"{texts['title']}\n{texts['description']}".strip(), body, bool(png),
+                              rows=[[duel_kit_select(guild, "x:arena:kit", kit)], buttons], footer=texts["footer"])
     return layout, duel_files(png)
 
 
@@ -8369,6 +8367,71 @@ async def arena_bulk_deleted(payload: discord.RawBulkMessageDeleteEvent):
     await arena_restore(payload.guild_id, list(payload.message_ids))
 
 
+DUEL_MSG_DEFAULT = {
+    "title": "# {icon} {mode} DUEL ARENA",
+    "description": "*Pick a gamemode, join a side and prove yourself.*",
+    "footer": "-# Pick gamemode \u279C other team accepts or declines \u279C private match channel \u279C "
+              "both teams confirm the winner \u2022 {server} \u2022 Matches started: {played}"}
+
+
+def duel_msg_texts(guild: discord.Guild, mode: str, raw: bool = False, icon: str = "", played: int = 0) -> dict:
+    """Title, description and footer of the duel panel of one mode (edited with the msg commands)."""
+    saved = (get_setting(guild.id, "duel_msg") or {}).get(mode, {})
+    texts = {key: saved.get(key, default) for key, default in DUEL_MSG_DEFAULT.items()}
+    if raw:
+        return texts
+    return {key: value.replace("{mode}", mode).replace("{icon}", icon or tier_icon("Sword"))
+            .replace("{server}", guild.name).replace("{played}", str(played)).strip() for key, value in texts.items()}
+
+
+class DuelMsgModal(discord.ui.Modal, title="Duel Panel Message"):
+    def __init__(self, modes: list, current: dict):
+        super().__init__()
+        self.modes = modes
+        self.fields = {}
+        for key, label in (("title", "Title"), ("description", "Description"), ("footer", "Footer")):
+            box = discord.ui.TextInput(label=f"{label} (empty = hide it)"[:45], style=discord.TextStyle.paragraph,
+                                       required=False, default=current[key][:1500], max_length=1500,
+                                       placeholder="{mode} {icon} {server} {played} are replaced")
+            self.fields[key] = box
+            self.add_item(box)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        guild = interaction.guild
+        values = {key: use_server_emojis(box.value.replace("\r\n", "\n").strip(), guild) for key, box in self.fields.items()}
+        saved = get_setting(guild.id, "duel_msg") or {}
+        for mode in self.modes:
+            saved[mode] = dict(values)
+        set_setting(guild.id, "duel_msg", saved)
+        for (message_id,) in run_sql("SELECT message_id FROM panels WHERE guild_id=? AND kind=?", guild.id, "arena"):
+            panel = load_panel(message_id)
+            if panel and panel[1]["mode"] in self.modes:
+                try:
+                    await arena_redraw(guild, message_id)
+                except discord.HTTPException as error:
+                    print(f"Duel message {panel[1]['mode']}: {error!r}")
+        await say(interaction, f"Saved for {', '.join(self.modes) if len(self.modes) < 5 else 'all duel panels'}.")
+
+
+class DuelMsgView(discord.ui.View):
+    def __init__(self, author_id: int, modes: list):
+        super().__init__(timeout=300)
+        self.author_id, self.modes = author_id, modes
+
+    @discord.ui.button(label="Edit Title, Description, Footer", style=discord.ButtonStyle.primary)
+    async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.author_id:
+            return await say(interaction, "Only the person who used the command can edit this.")
+        await interaction.response.send_modal(DuelMsgModal(self.modes, duel_msg_texts(interaction.guild, self.modes[0], raw=True)))
+
+
+async def duel_msg_menu(ctx: commands.Context, modes: list):
+    await ctx.send(st(f"Editing the panel message of **{'all duel panels' if len(modes) > 1 else modes[0]}**. "
+                      "{mode}, {icon}, {server} and {played} in the text are replaced."),
+                   view=DuelMsgView(ctx.author.id, modes), ephemeral=True)
+
+
 def arena_commands(mode: str):
     """Makes /<mode> duel and /<mode> remove (also !<mode> duel #channel)."""
     @bot.hybrid_group(name=mode, description=f"{mode} duel panel", invoke_without_command=True)
@@ -8406,11 +8469,41 @@ def arena_commands(mode: str):
         done = await arena_remove(channel, mode)
         await ctx.send(st("Panel removed." if done else f"No {mode} panel in that channel."), ephemeral=True)
 
+    @group.command(name="msg", description=f"Edit the title, description and footer of the {mode} duel panel")
+    @commands.has_guild_permissions(manage_guild=True)
+    async def message(ctx: commands.Context):
+        await duel_msg_menu(ctx, [mode])
+
     NOPREFIX_NEVER.add(mode)
 
 
 for _mode in DUEL_MODES:
     arena_commands(_mode)
+
+
+@bot.group(name="all", invoke_without_command=True)
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def all_group(ctx: commands.Context):
+    await ctx.send(st(f"Use {current_prefix(ctx.guild)}all duel msg"))
+
+
+@all_group.group(name="duel", invoke_without_command=True)
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def all_duel(ctx: commands.Context):
+    await ctx.send(st(f"Use {current_prefix(ctx.guild)}all duel msg"))
+
+
+@all_duel.command(name="msg")
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def all_duel_msg(ctx: commands.Context):
+    """!all duel msg: edit the title, description and footer of every duel panel at once."""
+    await duel_msg_menu(ctx, list(DUEL_MODES))
+
+
+NOPREFIX_NEVER.add("all")
 
 
 # ---------------- Applications (up to 10 questions each) ----------------
@@ -14774,7 +14867,9 @@ HELP_ICONS = {
 
 HELP_PAGES.update({name: (icon, entries) for (name, entries), icon in zip(EXTRA_PAGES.items(), ("\U0001F5A5\uFE0F",))})
 HELP_PAGES["Duels"] = ("\u2694\uFE0F", [
-    (f"{m} duel", "#channel [@referee] [#results]", f"Permanent {m} duel panel") for m in DUEL_MODES]
+    (f"{m} duel", "#channel [@referee] [#results]", f"Permanent {m} duel panel") for m in DUEL_MODES] + [
+    (f"{m} msg", "", f"Edit the {m} panel title, description, footer") for m in DUEL_MODES] + [
+    ("all duel msg", "", "Edit the message of every duel panel")]
     + [("5v5 remove", "#channel", "Remove a panel (same for 4v4 to 1v1)")])
 HELP_PAGES["Panels"][1].extend([
     ("application add", "<name>", "New application with a question menu"),

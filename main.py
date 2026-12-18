@@ -7961,22 +7961,11 @@ async def arena_redraw(guild: discord.Guild, message_id: int, interaction: Optio
                 await arena_post(channel, saved[1])
 
 
-def duel_in_match(guild: discord.Guild, user_id: int) -> Optional[int]:
-    """Channel id of the running duel of this player, if any."""
-    for channel_id, ticket in (get_setting(guild.id, "duel_tickets") or {}).items():
-        if user_id in ticket["data"]["red"] + ticket["data"]["blue"] and guild.get_channel(int(channel_id)):
-            return int(channel_id)
-    return None
-
-
 def duel_busy(guild: discord.Guild, user_id: int) -> Optional[str]:
-    """Link to the running duel or the open challenge of this player, if any."""
-    running = duel_in_match(guild, user_id)
-    if running:
-        return f"<#{running}>"
-    for key, challenge in (get_setting(guild.id, "duel_challenges") or {}).items():
-        if user_id in challenge["red"] + challenge["blue"] and time.time() - challenge.get("time", 0) < DUEL_ANSWER_TIME:
-            return f"https://discord.com/channels/{guild.id}/{challenge['channel']}/{key}"
+    """Link to the open duel (challenge or running match) of this player, if any."""
+    for ch in (get_setting(guild.id, "duel_challenges") or {}).values():
+        if ch.get("home") and user_id in ch["red"] + ch["blue"] and not duel_expired(ch):
+            return f"https://discord.com/channels/{guild.id}/{ch['home']}/{ch['stub']}" if ch.get("stub") else "an open duel"
     return None
 
 
@@ -8027,8 +8016,8 @@ async def arena_buttons(interaction, action, data):
     await arena_redraw(guild, interaction.message.id, interaction)
     if challenge:
         try:
-            await duel_challenge_post(guild, interaction.channel, challenge)
-            await say(interaction, f"Challenge sent to the {duel_other(challenge['team']).title()} team.")
+            key = await duel_challenge_post(guild, interaction.channel, challenge)
+            await duel_card_send(interaction, key, challenge)  # a private card, only this player sees it
         except discord.HTTPException as error:
             print(f"Duel challenge: {error!r}")
             saved = load_panel(interaction.message.id)
@@ -8037,100 +8026,258 @@ async def arena_buttons(interaction, action, data):
                     "kit": challenge["kit"], "team": challenge["team"], "by": challenge["by"]})
                 update_panel(interaction.message.id, saved[1])
                 await arena_redraw(guild, interaction.message.id)
-            await say(interaction, "I could not post the challenge. I need to send messages and attach files there.")
+            await say(interaction, "I could not post the duel note. I need to send messages in this channel.")
 
 
-# ---- the challenge: the other team accepts or declines ----
-def duel_challenge_layout(guild: discord.Guild, ch: dict, has_image: bool, state: Optional[str] = None) -> discord.ui.LayoutView:
-    state = state or ch["state"]
-    team, arrow = ch["team"], blue_arrow()
-    foe = duel_other(team)
-    names = lambda t: " ".join(f"<@{u}>" for u in ch[t])  # noqa: E731
-    cancel = discord.ui.Button(label="Cancel Duel", custom_id="duelc:cancel", style=discord.ButtonStyle.secondary)
-    color, rows = DUEL_COLOR, []
+# ---- the duel card is private (only the players see it); the channel gets a small note with a View Duel button ----
+# Discord can only show a private message to someone who pressed something, so the other team presses View Duel.
+DUEL_MATCH_TIME = 6 * 3600  # a match nobody finishes is closed after this many seconds
+DUEL_VOTES = {"red": "Red Team won", "blue": "Blue Team won", "cancel": "Cancel the duel"}
+
+
+def duel_expired(ch: dict) -> bool:
+    limit = DUEL_MATCH_TIME if ch["state"] == "match" else DUEL_ANSWER_TIME
+    return time.time() - ch.get("time", 0) > limit
+
+
+def duel_is_staff(user: discord.Member, ch: dict) -> bool:
+    return user.guild_permissions.manage_guild or any(r.id == ch.get("referee") for r in user.roles)
+
+
+def duel_team_of(ch: dict, user_id: int) -> Optional[str]:
+    return next((t for t in ("red", "blue") if user_id in ch[t]), None)
+
+
+def duel_save(guild: discord.Guild, key: str, ch: Optional[dict]):
+    duels = get_setting(guild.id, "duel_challenges") or {}
+    if ch is None:
+        duels.pop(key, None)
+    else:
+        duels[key] = ch
+    set_setting(guild.id, "duel_challenges", duels)
+
+
+def duel_stub_text(guild: discord.Guild, ch: dict) -> tuple:
+    """(text, ids to ping) of the small public note."""
+    team, foe, state = ch["team"], duel_other(ch["team"]), ch["state"]
+    ids = lambda t: " ".join(f"<@{u}>" for u in ch[t])  # noqa: E731
     if state == "pending":
+        text = (f"{team_mark(team, guild)} **{team.upper()} TEAM** challenged {team_mark(foe, guild)} {ids(foe)} "
+                f"to a **{ch['mode']}** duel: {duel_kit(ch['kit'])}\n"
+                "-# Only the players can see the duel card. Press **View Duel** to accept or decline.")
+        return text, ch[foe]
+    if state == "declined":
+        last = ch["declined"][-1]
+        text = (f"{team_mark(foe, guild)} **{foe.upper()} TEAM** declined {duel_kit(last['kit'])}.\n"
+                f"{team_mark(team, guild)} {ids(team)} press **View Duel** and pick another gamemode.")
+        return text, ch[team]
+    text = (f"{tier_icon(ch['kit'])} **{ch['mode']} match is live:** {ids('red')} vs {ids('blue')}\n"
+            "-# Only the players can see the match card. Press **View Duel** to confirm the winner.")
+    votes = ch.get("votes", {})
+    if len(votes) == 2 and votes["red"] != votes["blue"]:
+        referee = guild.get_role(ch.get("referee") or 0)
+        text += f"\nThe teams do not agree. Change your vote, or {referee.mention if referee else 'an admin'} will decide."
+    return text, ch["red"] + ch["blue"]
+
+
+async def duel_stub_delete(guild: discord.Guild, ch: dict):
+    channel = guild.get_channel(ch.get("home") or 0)
+    if channel and ch.get("stub"):
+        try:
+            await channel.get_partial_message(ch["stub"]).delete()
+        except discord.HTTPException:
+            pass
+
+
+async def duel_stub_post(guild: discord.Guild, key: str):
+    """Posts the small public note again (so the right players get pinged) and removes the old one."""
+    ch = (get_setting(guild.id, "duel_challenges") or {}).get(key)
+    channel = guild.get_channel((ch or {}).get("home") or 0)
+    if not ch or not channel:
+        return
+    await duel_stub_delete(guild, ch)
+    text, ping = duel_stub_text(guild, ch)
+    message = await channel.send(
+        text, view=panel_view(discord.ui.Button(label="View Duel", custom_id=f"duelc:view:{key}", style=discord.ButtonStyle.primary)),
+        allowed_mentions=discord.AllowedMentions(users=[discord.Object(u) for u in ping], roles=True))
+    fresh = get_setting(guild.id, "duel_challenges") or {}
+    if key in fresh:
+        fresh[key]["stub"] = message.id
+        set_setting(guild.id, "duel_challenges", fresh)
+
+
+def duel_view_layout(guild: discord.Guild, ch: dict, key: str, user: discord.Member, has_image: bool,
+                     closed: Optional[str] = None) -> discord.ui.LayoutView:
+    """The private card of one viewer: what they can press depends on their team."""
+    team, arrow, state = ch["team"], blue_arrow(), ch["state"]
+    foe = duel_other(team)
+    mine, staff = duel_team_of(ch, user.id), duel_is_staff(user, ch)
+    names = lambda t: " ".join(f"<@{u}>" for u in ch[t])  # noqa: E731
+    cancel = discord.ui.Button(label="Cancel Duel", custom_id=f"duelc:cancel:{key}", style=discord.ButtonStyle.secondary)
+    color, rows = DUEL_COLOR, []
+    if closed is not None:
+        title, body, color = f"# {tier_icon(ch['kit'])} {ch['mode']} DUEL", closed, 0x8C8484
+    elif state == "pending":
         title = f"# {tier_icon(ch['kit'])} {ch['mode']} DUEL CHALLENGE"
         body = (f"{team_mark(team, guild)} **{team.upper()} TEAM** picked {duel_kit(ch['kit'])}\n"
-                f"{team_mark(foe, guild)} **{foe.upper()} TEAM**: {names(foe)}\n"
-                f"Any member of the {foe} team can **accept** or **decline**.")
-        rows = [[discord.ui.Button(label="Accept", custom_id="duelc:accept", style=discord.ButtonStyle.success),
-                 discord.ui.Button(label="Decline", custom_id="duelc:decline", style=discord.ButtonStyle.danger), cancel]]
+                f"{team_mark(foe, guild)} **{foe.upper()} TEAM**: {names(foe)}\n")
+        if mine == foe:
+            body += "Any member of your team can **accept** or **decline**."
+            rows = [[discord.ui.Button(label="Accept", custom_id=f"duelc:accept:{key}", style=discord.ButtonStyle.success),
+                     discord.ui.Button(label="Decline", custom_id=f"duelc:decline:{key}", style=discord.ButtonStyle.danger)
+                     ] + ([cancel] if staff else [])]
+        else:
+            body += f"Waiting for the {foe} team to answer."
+            rows = [[cancel]] if (mine == team or staff) else []
     elif state == "declined":
         last = ch["declined"][-1]
-        title = f"# {team_mark(foe, guild)} {foe.upper()} TEAM DECLINED"
-        body = (f"{duel_kit(last['kit'])} was declined by <@{last['by']}>.\n"
-                f"{team_mark(team, guild)} {names(team)}\n**Select another gamemode** or cancel the duel.")
-        select = duel_kit_select(guild, "duelc:kit", skip={d["kit"] for d in ch["declined"]})
-        rows, color = [[select] if select else [], [cancel]], 0xFF5252
-    else:  # accepted, cancelled, expired
-        title = f"# {tier_icon(ch['kit'])} {ch['mode']} DUEL"
-        body = ch.get("closed", "")
-        color = 0x60D680 if state == "accepted" else 0x8C8484
+        title, color = f"# {team_mark(foe, guild)} {foe.upper()} TEAM DECLINED", 0xFF5252
+        body = f"{duel_kit(last['kit'])} was declined by <@{last['by']}>.\n"
+        if mine == team:
+            select = duel_kit_select(guild, f"duelc:kit:{key}", skip={d["kit"] for d in ch["declined"]})
+            body += "**Select another gamemode** or cancel the duel."
+            rows = [[select] if select else [], [cancel]]
+        else:
+            body += f"Waiting for the {team} team to pick another gamemode."
+            rows = [[cancel]] if staff else []
+    else:  # match
+        votes = ch.get("votes", {})
+        title = f"# {tier_icon(ch['kit'])} {ch['mode']} MATCH"
+        body = (f"**Gamemode** {arrow} {duel_kit(ch['kit'])}\nWhen the fight ends, **both teams** press the same button.\n"
+                + "\n".join(f"**{t.title()} vote:** `{DUEL_VOTES.get(votes.get(t), 'Waiting')}`" for t in ("red", "blue")))
+        color = 0x60D680
+        if mine or staff:
+            rows = [[discord.ui.Button(label="Red Won", custom_id=f"duelc:vote-red:{key}", style=discord.ButtonStyle.danger,
+                                       emoji=team_button_emoji("red", guild)),
+                     discord.ui.Button(label="Blue Won", custom_id=f"duelc:vote-blue:{key}", style=discord.ButtonStyle.primary,
+                                       emoji=team_button_emoji("blue", guild)),
+                     discord.ui.Button(label="Cancel Duel", custom_id=f"duelc:vote-cancel:{key}",
+                                       style=discord.ButtonStyle.secondary)]]
     return duel_card_layout(title, body, has_image, rows=rows, color=color,
-                            footer=f"-# {guild.name} {arrow} the other team has {DUEL_ANSWER_TIME // 60} minutes to answer"
-                            if state == "pending" else "")
+                            footer=f"-# {guild.name} {arrow} only you and the other players can see this" if closed is None else "")
 
 
-async def duel_challenge_post(guild: discord.Guild, channel, ch: dict):
-    png = await duel_png(guild, ch, "pending", kit=ch["kit"])
-    foe = duel_other(ch["team"])
-    message = await channel.send(view=duel_challenge_layout(guild, ch, bool(png)), files=duel_files(png),
-                                 allowed_mentions=discord.AllowedMentions(users=[discord.Object(u) for u in ch[foe]]))
-    challenges = get_setting(guild.id, "duel_challenges") or {}
-    challenges[str(message.id)] = ch
-    set_setting(guild.id, "duel_challenges", challenges)
+async def duel_card_kwargs(guild: discord.Guild, ch: dict, key: str, user: discord.Member, closed: Optional[str] = None) -> dict:
+    """layout + attachments for one viewer (drawn again every time, so it always shows the newest state)."""
+    if closed is not None:
+        return {"view": duel_view_layout(guild, ch, key, user, False, closed), "attachments": []}
+    png = await duel_png(guild, ch, ch["state"], kit=ch["kit"])
+    return {"view": duel_view_layout(guild, ch, key, user, bool(png)), "attachments": duel_files(png)}
 
 
-async def duel_challenge_show(interaction: discord.Interaction, ch: dict, state: Optional[str] = None):
-    """Draws the challenge message again (after the interaction was deferred)."""
-    state = state or ch["state"]
-    png = await duel_png(interaction.guild, ch, state if state != "pending" else "pending", kit=ch["kit"])
-    await interaction.edit_original_response(view=duel_challenge_layout(interaction.guild, ch, bool(png), state),
-                                             attachments=duel_files(png))
+async def duel_card_send(interaction: discord.Interaction, key: str, ch: dict):
+    """Sends the private card as a new message that only this player sees."""
+    kwargs = await duel_card_kwargs(interaction.guild, ch, key, interaction.user)
+    kwargs["files"] = kwargs.pop("attachments")
+    await interaction.followup.send(ephemeral=True, **kwargs)
 
 
-async def duel_post_result(channel, title: str, body: str, png: Optional[bytes], color: int = 0xFFC53D):
+async def duel_card_update(interaction: discord.Interaction, key: str, ch: dict, closed: Optional[str] = None):
+    """Draws the private card of the player who pressed the button again."""
+    await interaction.edit_original_response(**await duel_card_kwargs(interaction.guild, ch, key, interaction.user, closed))
+
+
+async def duel_challenge_post(guild: discord.Guild, home, ch: dict) -> str:
+    """Saves a new challenge and posts the small note for the other team. Returns the id of the duel."""
+    key = os.urandom(4).hex()
+    ch.update(home=home.id, stub=None, time=int(time.time()))
+    duel_save(guild, key, ch)
+    try:
+        await duel_stub_post(guild, key)
+    except discord.HTTPException:
+        duel_save(guild, key, None)
+        raise
+    return key
+
+
+async def duel_post_result(channel, title: str, body: str, png: Optional[bytes], color: int = 0xFFC53D,
+                           footer: Optional[str] = None):
     layout = duel_card_layout(title, body, bool(png), color=color,
-                              footer=f"-# <t:{int(time.time())}:f>")
+                              footer=f"-# <t:{int(time.time())}:f>" if footer is None else footer)
     try:
         await channel.send(view=layout, files=duel_files(png), allowed_mentions=NO_PINGS)
     except discord.HTTPException as error:
         print(f"Duel result: {error!r}")
 
 
+async def duel_finish(guild: discord.Guild, ticket: dict, winner: str, confirmed: str):
+    """The duel result: a picture card with names only. The player render is only used in the tier result."""
+    data = ticket["data"]
+    channel = guild.get_channel(data.get("results") or 0) or guild.get_channel(ticket["channel"])
+    if not channel:
+        return
+    lose = duel_other(winner)
+    png = await duel_png(guild, data, "result", kit=data["kit"], winner=winner, faces=False)
+    texts = duel_result_texts(guild, mark=team_mark(winner, guild), team=winner.upper(), mode=data["mode"],
+                              kit=duel_kit(data["kit"]), confirmed=confirmed, time=f"<t:{int(time.time())}:f>")
+    body = (f"{texts['description']}\n\n\U0001F451 **VICTORS**\n" + "\n".join(f"> <@{u}>" for u in data[winner])
+            + "\n\n\u2694\uFE0F **DEFEATED**\n" + "\n".join(f"> <@{u}>" for u in data[lose]))
+    if data.get("declined"):
+        body += "\n\n**Declined before:** " + ", ".join(
+            f"{duel_kit(d['kit'])} by {d['team'].title()} team" for d in data["declined"])
+    await duel_post_result(channel, texts["title"], body, png, footer=texts["footer"])
+
+
+@bot.listen("on_ready")
+async def duel_clock():
+    """Removes the notes of duels nobody answered or finished."""
+    if getattr(bot, "_duel_clock", False):
+        return
+    bot._duel_clock = True
+    while not bot.is_closed():
+        await asyncio.sleep(60)
+        for guild in bot.guilds:
+            try:
+                duels = get_setting(guild.id, "duel_challenges") or {}
+                old = [k for k, c in duels.items() if duel_expired(c)]
+                if not old:
+                    continue
+                gone = [duels.pop(k) for k in old]
+                set_setting(guild.id, "duel_challenges", duels)
+                for ch in gone:
+                    await duel_stub_delete(guild, ch)
+            except Exception as error:
+                print(f"Duel clock: {error!r}")
+
+
 @bot.listen("on_interaction")
-async def duel_challenge_router(interaction: discord.Interaction):
+async def duel_router(interaction: discord.Interaction):
     custom_id = (interaction.data or {}).get("custom_id", "")
     if interaction.type != discord.InteractionType.component or not custom_id.startswith("duelc:") or not interaction.guild:
         return
-    guild, user, key = interaction.guild, interaction.user, str(interaction.message.id)
-    action = custom_id.split(":")[1]
-    challenges = get_setting(guild.id, "duel_challenges") or {}
-    ch = challenges.get(key)
+    guild, user = interaction.guild, interaction.user
+    parts = custom_id.split(":")
+    action, key = parts[1], (parts[2] if len(parts) > 2 else "")
+    duels = get_setting(guild.id, "duel_challenges") or {}
+    ch = duels.get(key)
     if not ch:
-        return await say(interaction, "This challenge is already closed.")
+        return await say(interaction, "This duel is already closed.")
     team = ch["team"]
     foe = duel_other(team)
-    staff = user.guild_permissions.manage_guild or any(r.id == ch.get("referee") for r in user.roles)
+    mine, staff = duel_team_of(ch, user.id), duel_is_staff(user, ch)
+    if not (mine or staff):
+        return await say(interaction, "This duel is not yours.")
+    if duel_expired(ch):  # nobody answered or finished
+        duel_save(guild, key, None)
+        await duel_stub_delete(guild, ch)
+        return await say(interaction, "This duel expired and was closed.")
 
-    if time.time() - ch.get("time", 0) > DUEL_ANSWER_TIME:  # nobody answered
-        challenges.pop(key)
-        set_setting(guild.id, "duel_challenges", challenges)
-        ch.update(state="expired", closed="Nobody answered in time, so the challenge was closed.")
-        await interaction.response.defer()
-        return await duel_challenge_show(interaction, ch, "expired")
+    if action == "view":
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        return await duel_card_send(interaction, key, ch)
 
     if action in ("accept", "decline"):
         if ch["state"] != "pending":
-            return await say(interaction, "Wait for the challenge to be sent again.")
-        if user.id not in ch[foe]:
+            return await say(interaction, "There is nothing to answer right now.")
+        if mine != foe:
             return await say(interaction, f"Only members of the {foe} team can answer this.")
         if action == "decline":
             ch["declined"].append({"kit": ch["kit"], "team": foe, "by": user.id})
             ch.update(state="declined", time=int(time.time()))
-            set_setting(guild.id, "duel_challenges", challenges)
+            duel_save(guild, key, ch)
             await interaction.response.defer()
-            await duel_challenge_show(interaction, ch)
+            await duel_card_update(interaction, key, ch)
+            await duel_stub_post(guild, key)
             channel = guild.get_channel(ch.get("results") or 0)
             if channel:  # shown in the duel results too
                 png = await duel_png(guild, ch, "declined", kit=ch["kit"], faces=False)
@@ -8138,21 +8285,11 @@ async def duel_challenge_router(interaction: discord.Interaction):
                                        f"**{ch['mode']} Duel** \u2022 {duel_kit(ch['kit'])}\nDeclined by <@{user.id}>. "
                                        f"{team.title()} team must pick another gamemode.", png, 0xFF5252)
             return
-        # accept: the match channel is made, the challenge is gone
-        challenges.pop(key)
-        set_setting(guild.id, "duel_challenges", challenges)
+        ch.update(state="match", votes={}, time=int(time.time()))  # accepted: the match starts
+        duel_save(guild, key, ch)
         await interaction.response.defer()
-        match = {k: ch[k] for k in ("mode", "kit", "red", "blue", "referee", "results", "category", "declined")}
-        try:
-            channel = await duel_ticket(guild, match, interaction.message)
-        except discord.HTTPException as error:
-            print(f"Duel ticket: {error!r}")
-            challenges = get_setting(guild.id, "duel_challenges") or {}
-            challenges[key] = ch  # keep it open, someone can try again
-            set_setting(guild.id, "duel_challenges", challenges)
-            return await say(interaction, "I could not create the match channel. I need Manage Channels.")
-        ch.update(state="accepted", closed=f"Accepted by <@{user.id}>.\nYour match channel: {channel.mention}")
-        await duel_challenge_show(interaction, ch, "accepted")
+        await duel_card_update(interaction, key, ch)
+        await duel_stub_post(guild, key)
         saved = load_panel(ch["panel"])
         if saved:
             saved[1]["played"] = saved[1].get("played", 0) + 1
@@ -8166,159 +8303,50 @@ async def duel_challenge_router(interaction: discord.Interaction):
     if action == "kit":
         if ch["state"] != "declined":
             return await say(interaction, "The other team has not answered yet.")
-        if user.id not in ch[team]:
+        if mine != team:
             return await say(interaction, f"Only members of the {team} team can pick the gamemode.")
         kit = ((interaction.data or {}).get("values") or [""])[0]
         if kit not in duel_kits(guild) or kit in {d["kit"] for d in ch["declined"]}:
             return await say(interaction, "Pick a gamemode that was not declined yet.")
         ch.update(kit=kit, by=user.id, state="pending", time=int(time.time()))
-        set_setting(guild.id, "duel_challenges", challenges)
+        duel_save(guild, key, ch)
         await interaction.response.defer()
-        await duel_challenge_show(interaction, ch)
-        await interaction.followup.send(
-            f"{' '.join(f'<@{u}>' for u in ch[foe])} **{team.title()} team** picked **{kit}**. Accept or decline above.",
-            allowed_mentions=discord.AllowedMentions(users=[discord.Object(u) for u in ch[foe]]))
-        return
+        await duel_card_update(interaction, key, ch)
+        return await duel_stub_post(guild, key)
 
     if action == "cancel":
-        if user.id not in ch[team] and not staff:
+        if mine != team and not staff:
             return await say(interaction, "Only the challengers or a referee can cancel this.")
-        challenges.pop(key)
-        set_setting(guild.id, "duel_challenges", challenges)
-        ch.update(state="cancelled", closed=f"Cancelled by {user.mention}.")
+        duel_save(guild, key, None)
         await interaction.response.defer()
-        await duel_challenge_show(interaction, ch, "cancelled")
+        await duel_card_update(interaction, key, ch, closed=f"Cancelled by {user.mention}.")
+        return await duel_stub_delete(guild, ch)
 
-
-# ---- the match channel ----
-async def duel_ticket(guild: discord.Guild, data: dict, panel: discord.Message):
-    """Private channel for an accepted duel; both teams confirm who won."""
-    see = discord.PermissionOverwrite(view_channel=True, send_messages=True, attach_files=True, read_message_history=True)
-    rules = {guild.default_role: discord.PermissionOverwrite(view_channel=False), guild.me: see}
-    referee = guild.get_role(data.get("referee") or 0)
-    for target in [referee] + [guild.get_member(u) for u in data["red"] + data["blue"]]:
-        if target:
-            rules[target] = see
-    category = guild.get_channel(data.get("category") or 0) or panel.channel.category
-    channel = await guild.create_text_channel(f"duel-{data['mode']}-{str(discord.utils.time_snowflake(discord.utils.utcnow()))[-4:]}",
-                                              overwrites=rules, category=category)
-    png = await duel_png(guild, data, "match", kit=data["kit"])
-    ticket = {"data": data, "channel": panel.channel.id, "votes": {}, "v2": True, "image": bool(png)}
-    tickets = get_setting(guild.id, "duel_tickets") or {}
-    tickets[str(channel.id)] = ticket
-    set_setting(guild.id, "duel_tickets", tickets)
-    await channel.send(view=duel_ticket_layout(ticket, guild), files=duel_files(png),
-                       allowed_mentions=discord.AllowedMentions(users=True, roles=True))
-    return channel
-
-
-DUEL_VOTES = {"red": "Red Team won", "blue": "Blue Team won", "cancel": "Cancel the duel"}
-
-
-def duel_ticket_layout(ticket: dict, guild: discord.Guild, buttons: bool = True) -> discord.ui.LayoutView:
-    data, votes = ticket["data"], ticket.get("votes", {})
-    referee = guild.get_role(data.get("referee") or 0)
-    pings = " ".join(f"<@{u}>" for u in data["red"] + data["blue"]) + (f" {referee.mention}" if referee else "")
-    body = (f"**Gamemode** {blue_arrow()} {duel_kit(data['kit'])}\nWhen the fight ends, **both teams** press the same button.\n"
-            + "\n".join(f"**{t.title()} vote:** `{DUEL_VOTES.get(votes.get(t), 'Waiting')}`" for t in ("red", "blue")))
-    rows = [[discord.ui.Button(label="Red Won", custom_id="duelt:red", style=discord.ButtonStyle.danger,
-                               emoji=team_button_emoji("red", guild)),
-             discord.ui.Button(label="Blue Won", custom_id="duelt:blue", style=discord.ButtonStyle.primary,
-                               emoji=team_button_emoji("blue", guild)),
-             discord.ui.Button(label="Cancel Duel", custom_id="duelt:cancel", style=discord.ButtonStyle.secondary)]] if buttons else []
-    return duel_card_layout(f"# {tier_icon(data['kit'])} {data['mode']} MATCH", body, ticket.get("image", False),
-                            rows=rows, above=pings)
-
-
-# the older embed version of the match message (matches that were already running)
-def duel_ticket_embed(ticket: dict, guild: Optional[discord.Guild] = None) -> discord.Embed:
-    data, votes = ticket["data"], ticket.get("votes", {})
-    embed = BareEmbed(color=DUEL_COLOR, description=(
-        f"# {tier_icon('Sword')} {data['mode']} MATCH\n**Kit** {blue_arrow()} {duel_kit(data['kit'])}\n"
-        "When the fight ends, **both teams** press the same button.\n\u200b"))
-    for team in ("red", "blue"):
-        embed.add_field(name="\u200b", value=f"{team_mark(team, guild)} **{team.upper()} TEAM**\n"
-                        + duel_slots(data[team], len(data[team])), inline=True)
-    embed.add_field(name="\u200b", inline=False, value="\n".join(
-        f"**{t.title()} vote:** `{DUEL_VOTES.get(votes.get(t), 'Waiting')}`" for t in ("red", "blue")))
-    return embed
-
-
-def duel_ticket_view(guild: Optional[discord.Guild] = None) -> discord.ui.View:
-    return panel_view(discord.ui.Button(label="Red Won", custom_id="duelt:red", style=discord.ButtonStyle.danger,
-                                        emoji=team_button_emoji("red", guild)),
-                      discord.ui.Button(label="Blue Won", custom_id="duelt:blue", style=discord.ButtonStyle.primary,
-                                        emoji=team_button_emoji("blue", guild)),
-                      discord.ui.Button(label="Cancel Duel", custom_id="duelt:cancel", style=discord.ButtonStyle.secondary))
-
-
-def duel_ticket_edit(ticket: dict, guild: discord.Guild, buttons: bool = True) -> dict:
-    """kwargs for edit_message: a picture card for new matches, the old embed for matches that were already running."""
-    if ticket.get("v2"):
-        return {"view": duel_ticket_layout(ticket, guild, buttons)}
-    return {"embed": duel_ticket_embed(ticket, guild), "view": duel_ticket_view(guild) if buttons else None}
-
-
-async def duel_finish(guild: discord.Guild, ticket: dict, winner: str, confirmed: str):
-    """The duel result: a picture card with names only. The player render is only used in the tier result."""
-    data = ticket["data"]
-    channel = guild.get_channel(data.get("results") or 0) or guild.get_channel(ticket["channel"])
-    if not channel:
-        return
-    lose = duel_other(winner)
-    png = await duel_png(guild, data, "result", kit=data["kit"], winner=winner, faces=False)
-    body = (f"**{data['mode']} Duel** \u2022 {duel_kit(data['kit'])}\n\n"
-            f"\U0001F451 **VICTORS**\n" + "\n".join(f"> <@{u}>" for u in data[winner])
-            + "\n\n\u2694\uFE0F **DEFEATED**\n" + "\n".join(f"> <@{u}>" for u in data[lose]))
-    if data.get("declined"):
-        body += "\n\n**Declined before:** " + ", ".join(
-            f"{duel_kit(d['kit'])} by {d['team'].title()} team" for d in data["declined"])
-    body += f"\n\n-# Confirmed by {confirmed}"
-    await duel_post_result(channel, f"# {team_mark(winner, guild)} {winner.upper()} TEAM WINS", body, png)
-
-
-@bot.listen("on_interaction")
-async def duel_ticket_router(interaction: discord.Interaction):
-    custom_id = (interaction.data or {}).get("custom_id", "")
-    if interaction.type != discord.InteractionType.component or not custom_id.startswith("duelt:") or not interaction.guild:
-        return
-    guild, user, key = interaction.guild, interaction.user, str(interaction.channel_id)
-    choice = custom_id.split(":")[1]
-    tickets = get_setting(guild.id, "duel_tickets") or {}
-    ticket = tickets.get(key)
-    if not ticket or choice not in DUEL_VOTES:
-        return await say(interaction, "This duel is already closed.")
-    data = ticket["data"]
-    referee_id = data.get("referee")
-    team = next((t for t in ("red", "blue") if user.id in data[t]), None)
-    staff = user.guild_permissions.manage_guild or any(r.id == referee_id for r in user.roles)
-    if not (team or staff):
-        return await say(interaction, "Only the players or a referee can use this.")
-
-    # no await between reading and saving the ticket, so two clicks cannot overwrite each other
-    votes = ticket.setdefault("votes", {})
-    if team:
-        votes[team] = choice
-        agreed, confirmed = votes.get("red") == votes.get("blue"), "Both teams"
-    else:  # a referee who is not playing decides alone
-        agreed, confirmed = True, user.mention
-    if not agreed:
-        set_setting(guild.id, "duel_tickets", tickets)
-        await interaction.response.edit_message(**duel_ticket_edit(ticket, guild))
-        if len(votes) == 2:
-            referee = guild.get_role(referee_id or 0)
-            await interaction.followup.send(
-                f"The teams do not agree. Change your vote, or {referee.mention if referee else 'an admin'} will decide.",
-                allowed_mentions=discord.AllowedMentions(roles=True))
-        return
-    tickets.pop(key)
-    set_setting(guild.id, "duel_tickets", tickets)
-    await interaction.response.edit_message(**duel_ticket_edit(ticket, guild, buttons=False))
-    await interaction.followup.send("Duel cancelled." if choice == "cancel" else f"{DUEL_VOTES[choice]}. Closing in 10 seconds.")
-    if choice != "cancel":
-        await duel_finish(guild, ticket, choice, confirmed)
-    await asyncio.sleep(10)
-    await interaction.channel.delete()
+    if action.startswith("vote-"):
+        choice = action[5:]
+        if ch["state"] != "match" or choice not in DUEL_VOTES:
+            return await say(interaction, "The match is not running.")
+        # no await between reading and saving, so two clicks cannot overwrite each other
+        votes = ch.setdefault("votes", {})
+        if mine:
+            votes[mine] = choice
+            agreed, confirmed = votes.get("red") == votes.get("blue"), "Both teams"
+        else:  # a referee who is not playing decides alone
+            agreed, confirmed = True, user.mention
+        if not agreed:
+            duel_save(guild, key, ch)
+            await interaction.response.defer()
+            await duel_card_update(interaction, key, ch)
+            if len(votes) == 2:
+                await duel_stub_post(guild, key)  # tells everybody the teams do not agree
+            return
+        duel_save(guild, key, None)
+        await interaction.response.defer()
+        await duel_card_update(interaction, key, ch, closed="Duel cancelled." if choice == "cancel"
+                               else f"{DUEL_VOTES[choice]}. The result was posted.")
+        await duel_stub_delete(guild, ch)
+        if choice != "cancel":
+            await duel_finish(guild, {"data": ch, "channel": ch["home"]}, choice, confirmed)
 
 
 async def arena_remove(channel: discord.TextChannel, mode: str) -> int:
@@ -8384,15 +8412,34 @@ def duel_msg_texts(guild: discord.Guild, mode: str, raw: bool = False, icon: str
             .replace("{server}", guild.name).replace("{played}", str(played)).strip() for key, value in texts.items()}
 
 
-class DuelMsgModal(discord.ui.Modal, title="Duel Panel Message"):
-    def __init__(self, modes: list, current: dict):
+DUEL_RESULT_DEFAULT = {"title": "# {mark} {team} TEAM WINS", "description": "**{mode} Duel** \u2022 {kit}",
+                       "footer": "-# Confirmed by {confirmed} \u2022 {time}"}
+
+
+def duel_result_texts(guild: discord.Guild, raw: bool = False, **values) -> dict:
+    """Title, description and footer of the duel result (edited with !duel result msg)."""
+    saved = get_setting(guild.id, "duel_result_msg") or {}
+    texts = {key: saved.get(key, default) for key, default in DUEL_RESULT_DEFAULT.items()}
+    if raw:
+        return texts
+    out = {}
+    for key, value in texts.items():
+        for name, text in values.items():
+            value = value.replace("{" + name + "}", str(text))
+        out[key] = value.strip()
+    return out
+
+
+class DuelMsgModal(discord.ui.Modal, title="Duel Message"):
+    def __init__(self, modes: list, current: dict, result: bool = False):
         super().__init__()
-        self.modes = modes
+        self.modes, self.result = modes, result
         self.fields = {}
         for key, label in (("title", "Title"), ("description", "Description"), ("footer", "Footer")):
             box = discord.ui.TextInput(label=f"{label} (empty = hide it)"[:45], style=discord.TextStyle.paragraph,
                                        required=False, default=current[key][:1500], max_length=1500,
-                                       placeholder="{mode} {icon} {server} {played} are replaced")
+                                       placeholder=("{mark} {team} {mode} {kit} {confirmed} {time}" if result
+                                                    else "{mode} {icon} {server} {played}") + " are replaced")
             self.fields[key] = box
             self.add_item(box)
 
@@ -8400,6 +8447,9 @@ class DuelMsgModal(discord.ui.Modal, title="Duel Panel Message"):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         values = {key: use_server_emojis(box.value.replace("\r\n", "\n").strip(), guild) for key, box in self.fields.items()}
+        if self.result:
+            set_setting(guild.id, "duel_result_msg", dict(values))
+            return await say(interaction, "Saved. The next duel result uses this message.")
         saved = get_setting(guild.id, "duel_msg") or {}
         for mode in self.modes:
             saved[mode] = dict(values)
@@ -8415,15 +8465,17 @@ class DuelMsgModal(discord.ui.Modal, title="Duel Panel Message"):
 
 
 class DuelMsgView(discord.ui.View):
-    def __init__(self, author_id: int, modes: list):
+    def __init__(self, author_id: int, modes: list, result: bool = False):
         super().__init__(timeout=300)
-        self.author_id, self.modes = author_id, modes
+        self.author_id, self.modes, self.result = author_id, modes, result
 
     @discord.ui.button(label="Edit Title, Description, Footer", style=discord.ButtonStyle.primary)
     async def edit(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.author_id:
             return await say(interaction, "Only the person who used the command can edit this.")
-        await interaction.response.send_modal(DuelMsgModal(self.modes, duel_msg_texts(interaction.guild, self.modes[0], raw=True)))
+        current = (duel_result_texts(interaction.guild, raw=True) if self.result
+                   else duel_msg_texts(interaction.guild, self.modes[0], raw=True))
+        await interaction.response.send_modal(DuelMsgModal(self.modes, current, self.result))
 
 
 async def duel_msg_menu(ctx: commands.Context, modes: list):
@@ -8504,6 +8556,33 @@ async def all_duel_msg(ctx: commands.Context):
 
 
 NOPREFIX_NEVER.add("all")
+
+
+@bot.group(name="duel", invoke_without_command=True)
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def duel_group(ctx: commands.Context):
+    await ctx.send(st(f"Use {current_prefix(ctx.guild)}duel result msg"))
+
+
+@duel_group.group(name="result", invoke_without_command=True)
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def duel_result_group(ctx: commands.Context):
+    await ctx.send(st(f"Use {current_prefix(ctx.guild)}duel result msg"))
+
+
+@duel_result_group.command(name="msg")
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def duel_result_msg(ctx: commands.Context):
+    """!duel result msg: edit the title, description and footer of the duel result card."""
+    await ctx.send(st("Editing the **duel result** message. {mark} {team} {mode} {kit} {confirmed} and {time} in the text are "
+                      "replaced. The winners and losers are always listed under the description."),
+                   view=DuelMsgView(ctx.author.id, list(DUEL_MODES), result=True))
+
+
+NOPREFIX_NEVER.add("duel")
 
 
 # ---------------- Applications (up to 10 questions each) ----------------
@@ -14869,7 +14948,8 @@ HELP_PAGES.update({name: (icon, entries) for (name, entries), icon in zip(EXTRA_
 HELP_PAGES["Duels"] = ("\u2694\uFE0F", [
     (f"{m} duel", "#channel [@referee] [#results]", f"Permanent {m} duel panel") for m in DUEL_MODES] + [
     (f"{m} msg", "", f"Edit the {m} panel title, description, footer") for m in DUEL_MODES] + [
-    ("all duel msg", "", "Edit the message of every duel panel")]
+    ("all duel msg", "", "Edit the message of every duel panel"),
+    ("duel result msg", "", "Edit the duel result title, description, footer")]
     + [("5v5 remove", "#channel", "Remove a panel (same for 4v4 to 1v1)")])
 HELP_PAGES["Panels"][1].extend([
     ("application add", "<name>", "New application with a question menu"),
